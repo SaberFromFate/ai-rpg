@@ -1,0 +1,13 @@
+node_modules/
+dist/
+target/
+*.log
+.DS_Store
+Thumbs.db
+
+# Tauri generates these on build
+apps/desktop/src-tauri/gen/
+
+# Local env
+.env
+.env.local

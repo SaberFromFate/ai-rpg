@@ -1,0 +1,286 @@
+/* Application shell: window, title bar, navigation rail. */
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg);
+}
+
+.app__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.app__main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------- Title bar ---------- */
+
+.titlebar {
+  flex: none;
+  height: var(--titlebar-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--line);
+  padding-left: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+body[data-os='macos'] .titlebar {
+  padding-left: 86px;
+}
+
+.titlebar__brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 100%;
+  min-width: 0;
+  padding-right: 16px;
+}
+
+.titlebar__mark {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex: none;
+}
+
+.titlebar__name {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.titlebar__sep {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  margin: 0 2px;
+  flex: none;
+}
+
+.titlebar__subtitle {
+  font-size: 12px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.titlebar__controls {
+  display: flex;
+  height: 100%;
+}
+
+.titlebar__btn {
+  width: 46px;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.titlebar__btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.titlebar__btn--close:hover {
+  background: #c42b1c;
+  color: #fff;
+}
+
+/* ---------- In-app menu bar (Windows / Linux) ---------- */
+
+.menubar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 0 6px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+}
+
+.menubar__group {
+  position: relative;
+}
+
+.menubar__label {
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: default;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.menubar__label:hover,
+.menubar__label.is-open {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.menubar__dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 240px;
+  padding: 5px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  z-index: 40;
+  animation: menu-in 0.1s ease-out;
+}
+
+.menubar__item {
+  display: grid;
+  grid-template-columns: 14px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: default;
+}
+
+.menubar__item:hover {
+  background: var(--accent-soft);
+}
+
+.menubar__check {
+  color: var(--accent);
+  font-size: 11px;
+  text-align: center;
+}
+
+.menubar__accel {
+  padding-left: 18px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.menubar__sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--line);
+}
+
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---------- Navigation rail ---------- */
+.rail {
+  flex: none;
+  width: var(--rail-w);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 0 12px;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--line);
+}
+
+.rail__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rail__btn {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.rail__btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.rail__btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rail__btn.is-active::before {
+  content: '';
+  position: absolute;
+  left: -11px;
+  top: 50%;
+  width: 2px;
+  height: 18px;
+  margin-top: -9px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent);
+}
+
+.rail__foot {
+  display: flex;
+  justify-content: center;
+}
+
+.rail__version {
+  font-size: 10px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
