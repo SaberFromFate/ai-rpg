@@ -1,6 +1,8 @@
 mod commands;
 #[cfg(target_os = "macos")]
 mod menu;
+mod providers;
+mod secrets;
 
 use tauri::Emitter;
 
@@ -55,7 +57,13 @@ pub fn run() {
             commands::cmd_ping,
             commands::cmd_platform_info,
             commands::cmd_open_devtools,
-            commands::set_menu_language
+            commands::set_menu_language,
+            providers::provider_list_models,
+            providers::provider_chat,
+            providers::provider_probe_tools,
+            secrets::secret_set,
+            secrets::secret_get,
+            secrets::secret_delete
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

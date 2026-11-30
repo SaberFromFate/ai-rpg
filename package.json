@@ -11,6 +11,7 @@
     "dev": "npm run dev --workspace @airpg/desktop",
     "build": "npm run build --workspace @airpg/desktop",
     "typecheck": "npm run typecheck --workspace @airpg/desktop",
+    "mock:llm": "node tools/mock-provider.mjs",
     "tauri": "npm run tauri --workspace @airpg/desktop"
   },
   "allowScripts": {

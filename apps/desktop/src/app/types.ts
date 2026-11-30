@@ -1,3 +1,3 @@
 export type Screen = 'library' | 'game' | 'settings'
 
-export type SettingsTab = 'appearance' | 'language' | 'about'
+export type SettingsTab = 'appearance' | 'providers' | 'language' | 'about'

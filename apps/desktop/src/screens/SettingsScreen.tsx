@@ -1,4 +1,5 @@
 import { Button, Icon, Panel, Segmented, type IconName, type Locale, type Translate } from '@airpg/ui'
+import { ProvidersPanel } from '../components/ProvidersPanel'
 import {
   MEASURE_MAX,
   MEASURE_MIN,
@@ -19,8 +20,9 @@ interface SettingsScreenProps {
   platform: PlatformInfo | null
 }
 
-const TABS: ReadonlyArray<{ id: SettingsTab; icon: IconName; labelKey: 'settings.tab.appearance' | 'settings.tab.language' | 'settings.tab.about' }> = [
+const TABS: ReadonlyArray<{ id: SettingsTab; icon: IconName; labelKey: 'settings.tab.appearance' | 'settings.tab.providers' | 'settings.tab.language' | 'settings.tab.about' }> = [
   { id: 'appearance', icon: 'palette', labelKey: 'settings.tab.appearance' },
+  { id: 'providers', icon: 'server', labelKey: 'settings.tab.providers' },
   { id: 'language', icon: 'globe', labelKey: 'settings.tab.language' },
   { id: 'about', icon: 'info', labelKey: 'settings.tab.about' },
 ]
@@ -109,6 +111,8 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
               </Panel>
             </>
           ) : null}
+
+          {tab === 'providers' ? <ProvidersPanel t={t} /> : null}
 
           {tab === 'language' ? (
             <Panel title={t('settings.language.title')}>

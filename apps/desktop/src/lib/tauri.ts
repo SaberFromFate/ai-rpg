@@ -1,9 +1,38 @@
+import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 
 export interface PlatformInfo {
   os: string
   arch: string
   version: string
+}
+
+export interface ProviderConfig {
+  baseUrl: string
+  apiKey?: string | null
+  model: string
+  temperature: number
+  maxTokens: number
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string
+  toolCallId?: string
+  name?: string
+  toolCalls?: unknown[]
+}
+
+export interface ToolCall {
+  id: string
+  name: string
+  arguments: string
+}
+
+export interface ChatOutcome {
+  text: string
+  toolCalls: ToolCall[]
+  finishReason: string | null
 }
 
 /**
@@ -42,6 +71,52 @@ export async function openDevTools(): Promise<void> {
   } catch {
     /* no Rust side */
   }
+}
+
+export async function listModels(baseUrl: string, apiKey: string | null): Promise<string[]> {
+  return invoke<string[]>('provider_list_models', { baseUrl, apiKey })
+}
+
+export async function chat(
+  requestId: string,
+  config: ProviderConfig,
+  messages: ChatMessage[],
+  tools?: unknown[],
+): Promise<ChatOutcome> {
+  return invoke<ChatOutcome>('provider_chat', { requestId, config, messages, tools })
+}
+
+/** Returns true when the provider actually emits tool calls. */
+export async function probeTools(config: ProviderConfig): Promise<boolean> {
+  return invoke<boolean>('provider_probe_tools', { config })
+}
+
+export async function saveSecret(providerId: string, secret: string): Promise<void> {
+  await invoke('secret_set', { providerId, secret })
+}
+
+export async function loadSecret(providerId: string): Promise<string | null> {
+  try {
+    return await invoke<string | null>('secret_get', { providerId })
+  } catch {
+    return null
+  }
+}
+
+export async function deleteSecret(providerId: string): Promise<void> {
+  try {
+    await invoke('secret_delete', { providerId })
+  } catch {
+    /* nothing to delete */
+  }
+}
+
+/** Subscribes to streamed chat text; returns the unsubscribe function. */
+export async function onChatDelta(handler: (requestId: string, text: string) => void): Promise<() => void> {
+  const stop = await listen<{ requestId: string; text: string }>('chat:delta', (event) => {
+    handler(event.payload.requestId, event.payload.text)
+  })
+  return stop
 }
 
 export function isMacPlatform(os: string | null | undefined): boolean {

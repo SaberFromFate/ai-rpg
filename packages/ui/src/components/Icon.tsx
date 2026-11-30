@@ -20,6 +20,7 @@ export type IconName =
   | 'info'
   | 'spark'
   | 'back'
+  | 'server'
 
 const PATHS: Record<IconName, ReactNode> = {
   library: (
@@ -101,6 +102,15 @@ const PATHS: Record<IconName, ReactNode> = {
   ),
   spark: <path d="M12 3l1.9 5.4L19.5 10l-5.6 1.6L12 17l-1.9-5.4L4.5 10l5.6-1.6z" />,
   back: <path d="M15 5l-7 7 7 7" />,
+  server: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="6" rx="1.6" />
+      <rect x="3.5" y="13.5" width="17" height="6" rx="1.6" />
+      <circle cx="7.2" cy="7.5" r="0.9" />
+      <circle cx="7.2" cy="16.5" r="0.9" />
+      <path d="M11 7.5h6M11 16.5h6" />
+    </>
+  ),
 }
 
 interface IconProps {
