@@ -5,12 +5,16 @@
  *   npm run mock:llm            # http://127.0.0.1:4317/v1
  *   PORT=5000 npm run mock:llm
  *
- * Implements the two endpoints the app uses:
+ * Implements the endpoints the app uses:
  *   GET  /v1/models
  *   POST /v1/chat/completions   (streaming and non-streaming, tool calls included)
  *
- * It answers with deterministic text and can emit a `dice.roll` tool call,
- * which makes it useful for verifying the turn engine without real models.
+ * Modes:
+ *   - plain chat     — streams a snippet of narration;
+ *   - game mode      — when `choices.offer` is among the tools, plays a game
+ *                      master: dice.roll first, then narration + inventory.add
+ *                      + choices.offer after the tool result comes back;
+ *   - capability probe — answers a `ping` tool call when asked.
  */
 
 import { createServer } from 'node:http'
@@ -23,14 +27,15 @@ const MODELS = [
   { id: 'mock-narrator', object: 'model' },
 ]
 
-const toolsCalls = (name, args) => [
-  {
-    index: 0,
-    id: `call_${Date.now()}`,
+let callSequence = 0
+function toolCall(name, args) {
+  callSequence += 1
+  return {
+    id: `call_${Date.now()}_${callSequence}`,
     type: 'function',
     function: { name, arguments: JSON.stringify(args) },
-  },
-]
+  }
+}
 
 function readJson(request) {
   return new Promise((resolve, reject) => {
@@ -66,18 +71,80 @@ function lastUserMessage(messages = []) {
   return ''
 }
 
+function lastToolMessage(messages = []) {
+  const last = messages[messages.length - 1]
+  return last?.role === 'tool' ? last : null
+}
+
 function hasTool(body, name) {
   return Array.isArray(body.tools) && body.tools.some((tool) => tool?.function?.name === name)
 }
 
+function gameNarration(prompt, toolResult) {
+  let roll = ''
+  if (toolResult?.content) {
+    try {
+      const parsed = JSON.parse(toolResult.content)
+      if (typeof parsed.total === 'number') {
+        roll = `Кубик стукнул о камень: ${parsed.d20} + ${parsed.modifier} = ${parsed.total} против ${parsed.dc} — ${
+          parsed.success ? 'удача' : 'провал'
+        }. `
+      }
+    } catch {
+      roll = ''
+    }
+  }
+
+  return (
+    `${roll}Туман над переправой не двигается. Паромщик медленно поднимает голову, ` +
+    'но глаза его остаются закрытыми. «Ещё одна», — произносит он. — «Всем на тот берег. ' +
+    'Только обратно паром не ходит». Под бортом лодки, в чёрной воде, что-то светлеет — ' +
+    'моток верёвки, брошенный кем-то, кто уже не вернулся.' +
+    (prompt ? ` Ты пришёл сюда, чтобы: ${prompt}.` : '')
+  )
+}
+
+const GAME_CHOICES = {
+  options: [
+    { text: 'Окликнуть паромщика и спросить о дымке над городом' },
+    { text: 'Вытащить верёвку из воды' },
+    { text: 'Пойти берегом, держась кромки деревьев' },
+  ],
+}
+
 function buildAnswer(body) {
   const prompt = lastUserMessage(body.messages)
-  const wantsRoll = /брось|бросок|проверк|roll|check/i.test(prompt)
+  const toolMessage = lastToolMessage(body.messages)
+  const gameMode = hasTool(body, 'choices.offer')
 
-  if (hasTool(body, 'dice.roll') && wantsRoll) {
+  if (gameMode) {
+    if (toolMessage) {
+      const calls = []
+      const ropeAlready = body.messages.some(
+        (message) => message?.role === 'tool' && message?.name === 'inventory.add',
+      )
+      if (hasTool(body, 'inventory.add') && !ropeAlready) {
+        calls.push(toolCall('inventory.add', { name: 'Верёвка', quantity: 1, tags: ['находка'] }))
+      }
+      calls.push(toolCall('choices.offer', GAME_CHOICES))
+      return { text: gameNarration(prompt, toolMessage), toolCalls: calls, finish: 'tool_calls' }
+    }
+
     return {
-      toolCalls: toolsCalls('dice.roll', { stat: 'Ловкость', dc: 12, reason: prompt.slice(0, 80) }),
       text: '',
+      toolCalls: [toolCall('dice.roll', { stat: 'Ловкость', dc: 12, reason: prompt.slice(0, 80) })],
+      finish: 'tool_calls',
+    }
+  }
+
+  if (hasTool(body, 'ping')) {
+    return { text: '', toolCalls: [toolCall('ping', { value: 1 })], finish: 'tool_calls' }
+  }
+
+  if (hasTool(body, 'dice.roll') && /брось|бросок|проверк|roll|check/i.test(prompt)) {
+    return {
+      text: '',
+      toolCalls: [toolCall('dice.roll', { stat: 'Ловкость', dc: 12, reason: prompt.slice(0, 80) })],
       finish: 'tool_calls',
     }
   }
@@ -88,7 +155,7 @@ function buildAnswer(body) {
     '«Ещё одна», — произносит он. — «Всем на тот берег. Только обратно паром не ходит». ' +
     'Вдалеке, за водой, что-то тяжёлое ворочается во сне.'
 
-  return { toolCalls: null, text, finish: 'stop' }
+  return { text, toolCalls: null, finish: 'stop' }
 }
 
 function streamAnswer(response, body) {
@@ -116,22 +183,33 @@ function streamAnswer(response, body) {
 
   send(chunk({ role: 'assistant', content: '' }))
 
-  if (answer.toolCalls) {
-    send(chunk({ tool_calls: answer.toolCalls.map((call) => ({ ...call, index: 0 })) }))
-    send(chunk({}, 'tool_calls'))
+  const words = answer.text ? answer.text.split(' ') : []
+  let index = 0
+
+  const finish = () => {
+    if (answer.toolCalls) {
+      send(
+        chunk({
+          tool_calls: answer.toolCalls.map((call, position) => ({ ...call, index: position })),
+        }),
+      )
+      send(chunk({}, answer.finish))
+    } else {
+      send(chunk({}, answer.finish))
+    }
     response.write('data: [DONE]\n\n')
     response.end()
+  }
+
+  if (words.length === 0) {
+    finish()
     return
   }
 
-  const words = answer.text.split(' ')
-  let index = 0
   const timer = setInterval(() => {
     if (index >= words.length) {
       clearInterval(timer)
-      send(chunk({}, answer.finish))
-      response.write('data: [DONE]\n\n')
-      response.end()
+      finish()
       return
     }
     const piece = (index === 0 ? '' : ' ') + words[index]
@@ -177,11 +255,7 @@ const server = createServer(async (request, response) => {
         choices: [
           {
             index: 0,
-            message: {
-              role: 'assistant',
-              content: null,
-              tool_calls: toolsCalls('ping', { value: 1 }),
-            },
+            message: { role: 'assistant', content: null, tool_calls: [toolCall('ping', { value: 1 })] },
             finish_reason: 'tool_calls',
           },
         ],

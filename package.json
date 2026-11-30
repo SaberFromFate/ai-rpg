@@ -12,9 +12,13 @@
     "build": "npm run build --workspace @airpg/desktop",
     "typecheck": "npm run typecheck --workspace @airpg/desktop",
     "mock:llm": "node tools/mock-provider.mjs",
+    "engine:demo": "tsx tools/engine-demo.ts",
     "tauri": "npm run tauri --workspace @airpg/desktop"
   },
   "allowScripts": {
     "esbuild@0.28.2": true
+  },
+  "devDependencies": {
+    "tsx": "^4.23.15"
   }
 }
