@@ -25,6 +25,9 @@ pub struct ProviderConfig {
     pub temperature: f32,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// Qwen3-style models spend the whole budget on reasoning unless disabled.
+    #[serde(default)]
+    pub disable_thinking: bool,
 }
 
 fn default_temperature() -> f32 {
@@ -178,6 +181,7 @@ pub async fn provider_chat(
     config: ProviderConfig,
     messages: Vec<ChatMessage>,
     tools: Option<Vec<Value>>,
+    tool_choice: Option<Value>,
 ) -> Result<ChatOutcome, String> {
     let base = normalize_base(&config.base_url)?;
 
@@ -209,6 +213,14 @@ pub async fn provider_chat(
     if let Some(tools) = tools.filter(|items| !items.is_empty()) {
         body["tools"] = Value::Array(tools);
         body["tool_choice"] = json!("auto");
+    }
+
+    if let Some(choice) = tool_choice {
+        body["tool_choice"] = choice;
+    }
+
+    if config.disable_thinking {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     }
 
     let response = with_auth(
@@ -367,7 +379,7 @@ pub async fn provider_chat(
 pub async fn provider_probe_tools(config: ProviderConfig) -> Result<bool, String> {
     let base = normalize_base(&config.base_url)?;
 
-    let body = json!({
+    let mut body = json!({
         "model": config.model,
         "messages": [
             { "role": "system", "content": "You are a capability probe. Use the provided tool." },
@@ -387,9 +399,13 @@ pub async fn provider_probe_tools(config: ProviderConfig) -> Result<bool, String
         }],
         "tool_choice": "auto",
         "temperature": 0.0,
-        "max_tokens": 96,
+        "max_tokens": 512,
         "stream": false
     });
+
+    if config.disable_thinking {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
 
     let response = with_auth(
         client()?.post(format!("{base}/chat/completions")).json(&body),

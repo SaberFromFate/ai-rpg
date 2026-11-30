@@ -118,6 +118,9 @@ export const en = {
   'providers.field.modelHint': 'Load the list from the server, or type an identifier manually.',
   'providers.field.temperature': 'Temperature',
   'providers.field.maxTokens': 'Max response tokens',
+  'providers.field.disableThinking': 'Disable the thinking mode',
+  'providers.field.disableThinkingHint':
+    'For Qwen3-style models: sends enable_thinking = false. Otherwise the model spends the whole token budget on reasoning and may skip tool calls.',
   'providers.loadModels': 'Load models',
   'providers.checkTools': 'Probe tools',
   'providers.save': 'Save',

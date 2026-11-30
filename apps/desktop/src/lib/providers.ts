@@ -12,6 +12,8 @@ export interface ProviderSettings {
   maxTokens: number
   /** `null` means "not probed yet". */
   supportsTools: boolean | null
+  /** Send `chat_template_kwargs.enable_thinking = false` (Qwen3-style models). */
+  disableThinking: boolean
 }
 
 const STORAGE_KEY = 'airpg.providers.v1'
@@ -23,6 +25,7 @@ export const DEFAULT_PROVIDER: Omit<ProviderSettings, 'id'> = {
   temperature: 0.9,
   maxTokens: 2048,
   supportsTools: null,
+  disableThinking: false,
 }
 
 export function newProviderId(): string {
@@ -50,6 +53,7 @@ function sanitize(value: unknown): ProviderSettings | null {
     temperature: typeof record.temperature === 'number' ? record.temperature : 0.9,
     maxTokens: typeof record.maxTokens === 'number' ? record.maxTokens : 2048,
     supportsTools: typeof record.supportsTools === 'boolean' ? record.supportsTools : null,
+    disableThinking: record.disableThinking === true,
   }
 }
 

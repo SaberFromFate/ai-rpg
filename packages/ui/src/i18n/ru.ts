@@ -116,6 +116,9 @@ export const ru: Messages = {
   'providers.field.modelHint': 'Загрузи список с сервера или введи идентификатор вручную.',
   'providers.field.temperature': 'Температура',
   'providers.field.maxTokens': 'Максимум токенов ответа',
+  'providers.field.disableThinking': 'Отключить режим размышлений',
+  'providers.field.disableThinkingHint':
+    'Для Qwen3 и подобных: отправляет enable_thinking = false. Иначе модель тратит весь лимит на рассуждения и может не вызвать инструменты.',
   'providers.loadModels': 'Загрузить модели',
   'providers.checkTools': 'Проверить инструменты',
   'providers.save': 'Сохранить',

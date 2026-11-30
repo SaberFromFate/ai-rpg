@@ -9,11 +9,15 @@ export interface ChatMessage {
   toolCalls?: ToolCall[]
 }
 
+export type ToolChoice = 'auto' | 'none' | 'required' | { name: string }
+
 export interface ChatRequest {
   messages: ChatMessage[]
   tools: unknown[]
   temperature?: number
   maxTokens?: number
+  /** `required` forces at least one call; `{name}` forces one specific tool. */
+  toolChoice?: ToolChoice
 }
 
 export interface ChatResponse {
@@ -51,6 +55,13 @@ export interface TurnOptions {
   temperature?: number
   maxTokens?: number
   rng?: () => number
+  /** Send one reminder when the model ends a turn without offering choices. */
+  nudge?: boolean
+  /**
+   * Run the post-turn state audit. On by default: RP-tuned models regularly
+   * describe consequences without calling the matching tools.
+   */
+  reconcile?: boolean
 }
 
 export interface TurnResult {
@@ -63,6 +74,8 @@ export interface TurnResult {
   messages: ChatMessage[]
   rounds: number
   endedBy: 'choices' | 'no-tools' | 'max-rounds' | 'tool-limit'
+  /** Soft consistency problems worth showing in the audit panel. */
+  warnings: string[]
 }
 
 export interface ToolInvocation {

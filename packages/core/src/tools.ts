@@ -121,7 +121,7 @@ export const inventoryAdd: ToolDefinition = {
     } else {
       context.state.inventory.push(tags?.length ? { name, quantity, tags } : { name, quantity })
     }
-    return { inventory: context.state.inventory }
+    return { inventory: context.state.inventory.map((item) => ({ ...item })) }
   },
 }
 
@@ -145,7 +145,7 @@ export const inventoryRemove: ToolDefinition = {
     if (item.quantity < quantity) throw new Error(`В инвентаре только ${item.quantity} × «${name}»`)
     item.quantity -= quantity
     if (item.quantity === 0) context.state.inventory.splice(index, 1)
-    return { inventory: context.state.inventory }
+    return { inventory: context.state.inventory.map((entry) => ({ ...entry })) }
   },
 }
 
@@ -154,7 +154,7 @@ export const inventoryList: ToolDefinition = {
   description: 'Read the current inventory.',
   parameters: { type: 'object', properties: {} },
   run(_args, context) {
-    return { inventory: context.state.inventory }
+    return { inventory: context.state.inventory.map((item) => ({ ...item })) }
   },
 }
 
@@ -181,7 +181,7 @@ export const characterUpdate: ToolDefinition = {
       if (!(name in character.stats)) throw new Error(`Неизвестная характеристика «${name}»`)
       character.stats[name] = Math.max(1, Math.min(30, value))
     }
-    return { character }
+    return { character: { ...character, stats: { ...character.stats } } }
   },
 }
 

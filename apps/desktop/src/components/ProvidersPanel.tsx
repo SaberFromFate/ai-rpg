@@ -131,6 +131,7 @@ export function ProvidersPanel({ t }: ProvidersPanelProps) {
     model: provider.model,
     temperature: provider.temperature,
     maxTokens: provider.maxTokens,
+    disableThinking: provider.disableThinking,
   })
 
   const handleSave = async () => {
@@ -443,6 +444,18 @@ export function ProvidersPanel({ t }: ProvidersPanelProps) {
                   onChange={(event) => patchDraft({ maxTokens: Number(event.target.value) })}
                 />
               </div>
+            </div>
+
+            <div className="field">
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={draft.disableThinking}
+                  onChange={(event) => patchDraft({ disableThinking: event.target.checked })}
+                />
+                <span>{t('providers.field.disableThinking')}</span>
+              </label>
+              <p className="field__hint">{t('providers.field.disableThinkingHint')}</p>
             </div>
 
             <div className="form__actions">

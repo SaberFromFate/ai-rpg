@@ -13,6 +13,7 @@ export interface ProviderConfig {
   model: string
   temperature: number
   maxTokens: number
+  disableThinking?: boolean
 }
 
 export interface ChatMessage {
@@ -77,13 +78,27 @@ export async function listModels(baseUrl: string, apiKey: string | null): Promis
   return invoke<string[]>('provider_list_models', { baseUrl, apiKey })
 }
 
+export type ToolChoice = 'auto' | 'none' | 'required' | { name: string }
+
 export async function chat(
   requestId: string,
   config: ProviderConfig,
   messages: ChatMessage[],
   tools?: unknown[],
+  toolChoice?: ToolChoice,
 ): Promise<ChatOutcome> {
-  return invoke<ChatOutcome>('provider_chat', { requestId, config, messages, tools })
+  const choice = toolChoice
+    ? typeof toolChoice === 'string'
+      ? toolChoice
+      : { type: 'function', function: { name: toolChoice.name } }
+    : null
+  return invoke<ChatOutcome>('provider_chat', {
+    requestId,
+    config,
+    messages,
+    tools,
+    toolChoice: choice,
+  })
 }
 
 /** Returns true when the provider actually emits tool calls. */
