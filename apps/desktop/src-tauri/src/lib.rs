@@ -1,10 +1,13 @@
+mod books;
 mod commands;
 #[cfg(target_os = "macos")]
 mod menu;
 mod providers;
 mod secrets;
+mod store;
 
 use tauri::Emitter;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -19,12 +22,17 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
                 .build(),
         )
         .setup(|app| {
+            let database = store::open(app.handle())
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            app.manage(store::Db(std::sync::Mutex::new(database)));
+
             // macOS: native menu in the system menu bar. Other platforms use the
             // in-app menu bar component, so no native menu is attached there.
             #[cfg(target_os = "macos")]
@@ -63,7 +71,18 @@ pub fn run() {
             providers::provider_probe_tools,
             secrets::secret_set,
             secrets::secret_get,
-            secrets::secret_delete
+            secrets::secret_delete,
+            store::library_snapshot,
+            store::book_import,
+            store::book_detail,
+            store::book_chapter,
+            store::book_delete,
+            store::book_progress,
+            store::campaign_create,
+            store::campaign_detail,
+            store::campaign_save,
+            store::campaign_delete,
+            store::turn_append
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

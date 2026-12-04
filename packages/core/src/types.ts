@@ -42,6 +42,19 @@ export interface Choice {
   hint?: string
 }
 
+/** What the narrator must turn into prose. Produced by the director model. */
+export interface ScenePlan {
+  /** What actually happens: facts, not style. */
+  outcome: string
+  /** 3–5 mandatory story beats, in order. */
+  beats: string[]
+  /** Mood and pacing hint for the narrator. */
+  tone?: string
+  /** Explicit "do not" list (e.g. no new characters, no items). */
+  forbid?: string[]
+  choices: Choice[]
+}
+
 export interface ToolCall {
   id: string
   name: string

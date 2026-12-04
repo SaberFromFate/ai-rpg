@@ -4,6 +4,8 @@ export * from './tools'
 export * from './prompt'
 export * from './turn'
 export * from './reconcile'
+export * from './sanitize'
+export * from './narration'
 
 /** Current development stage of the application. */
-export const APP_STAGE = 2
+export const APP_STAGE = 3

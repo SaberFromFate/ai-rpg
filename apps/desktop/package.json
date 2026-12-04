@@ -14,6 +14,7 @@
     "@airpg/core": "*",
     "@airpg/ui": "*",
     "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

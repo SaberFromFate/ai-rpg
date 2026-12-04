@@ -23,6 +23,18 @@ futures-util = "0.3"
 tauri-plugin-log = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
+tauri-plugin-dialog = "2"
+
+# Library storage.
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+
+# Book import: EPUB (zip + html), FB2 (xml), TXT, PDF.
+zip = "2"
+quick-xml = "0.36"
+encoding_rs = "0.8"
+chardetng = "0.1"
+pdf-extract = "0.7"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

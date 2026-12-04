@@ -1,0 +1,170 @@
+import { invoke } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+import type { Choice, GameState } from '@airpg/core'
+
+/** Mirrors the Rust structs in `src-tauri/src/store.rs`. */
+
+export interface BookSummary {
+  id: string
+  title: string
+  author: string | null
+  format: string
+  chapters: number
+  words: number
+  chars: number
+  addedAt: number
+  progressChapter: number | null
+  progressScroll: number | null
+}
+
+export interface BookChapterMeta {
+  idx: number
+  title: string
+  words: number
+}
+
+export interface BookDetail {
+  book: BookSummary
+  chapters: BookChapterMeta[]
+}
+
+export interface BookText {
+  idx: number
+  title: string
+  body: string
+  chapters: number
+}
+
+export type CampaignMode = 'original' | 'book'
+
+export interface CampaignSummary {
+  id: string
+  title: string
+  mode: CampaignMode
+  bookId: string | null
+  bookTitle: string | null
+  premise: string | null
+  chapter: number
+  turns: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface TurnRecord {
+  idx: number
+  action: string
+  narration: string
+  choices: Choice[]
+  raw: string | null
+  createdAt: number
+}
+
+export interface CampaignDetail {
+  campaign: CampaignSummary
+  state: GameState
+  choices: Choice[]
+  turns: TurnRecord[]
+}
+
+export interface Snapshot {
+  books: BookSummary[]
+  campaigns: CampaignSummary[]
+}
+
+export interface NewCampaignInput {
+  title: string
+  mode: CampaignMode
+  bookId: string | null
+  premise: string | null
+  state: GameState
+  choices: Choice[]
+}
+
+const BOOK_FILTERS = [
+  { name: 'Книги', extensions: ['epub', 'fb2', 'pdf', 'txt', 'md'] },
+  { name: 'EPUB', extensions: ['epub'] },
+  { name: 'FB2', extensions: ['fb2'] },
+  { name: 'PDF', extensions: ['pdf'] },
+  { name: 'Текст', extensions: ['txt', 'md'] },
+]
+
+export async function librarySnapshot(): Promise<Snapshot> {
+  return invoke<Snapshot>('library_snapshot')
+}
+
+export async function importBook(path: string): Promise<BookSummary> {
+  return invoke<BookSummary>('book_import', { path })
+}
+
+export async function bookDetail(bookId: string): Promise<BookDetail> {
+  return invoke<BookDetail>('book_detail', { bookId })
+}
+
+export async function bookChapter(bookId: string, idx: number): Promise<BookText> {
+  return invoke<BookText>('book_chapter', { bookId, idx })
+}
+
+export async function deleteBook(bookId: string): Promise<void> {
+  await invoke('book_delete', { bookId })
+}
+
+export async function saveBookProgress(bookId: string, chapter: number, scroll: number): Promise<void> {
+  await invoke('book_progress', { bookId, chapter, scroll })
+}
+
+export async function createCampaign(input: NewCampaignInput): Promise<CampaignSummary> {
+  return invoke<CampaignSummary>('campaign_create', { input })
+}
+
+export async function campaignDetail(campaignId: string): Promise<CampaignDetail> {
+  return invoke<CampaignDetail>('campaign_detail', { campaignId })
+}
+
+export async function saveCampaign(
+  campaignId: string,
+  state: GameState,
+  choices: Choice[],
+  chapter?: number,
+): Promise<void> {
+  await invoke('campaign_save', { campaignId, state, choices, chapter })
+}
+
+export async function deleteCampaign(campaignId: string): Promise<void> {
+  await invoke('campaign_delete', { campaignId })
+}
+
+export async function appendTurn(
+  campaignId: string,
+  action: string,
+  narration: string,
+  choices: Choice[],
+  raw: string | null,
+): Promise<TurnRecord> {
+  return invoke<TurnRecord>('turn_append', { campaignId, action, narration, choices, raw })
+}
+
+/**
+ * Opens the native file picker and imports every selected book.
+ * Returns the imported books and per-file errors so the UI can report both.
+ */
+export async function pickAndImportBooks(): Promise<{ books: BookSummary[]; errors: string[] }> {
+  const picked = await open({ multiple: true, filters: BOOK_FILTERS })
+  if (!picked) return { books: [], errors: [] }
+  const paths = Array.isArray(picked) ? picked : [picked]
+
+  const books: BookSummary[] = []
+  const errors: string[] = []
+  for (const path of paths) {
+    try {
+      books.push(await importBook(path))
+    } catch (error) {
+      const name = path.split(/[\\/]/).pop() ?? path
+      errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return { books, errors }
+}
+
+export function formatCount(value: number): string {
+  return new Intl.NumberFormat().format(value)
+}

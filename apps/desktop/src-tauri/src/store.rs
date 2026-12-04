@@ -1,0 +1,756 @@
+//! Local library: books, campaigns and the turn history live in one SQLite
+//! file inside the app data directory. WAL mode + `user_version` migrations
+//! keep writes crash-safe and make future schema changes explicit.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::{AppHandle, Manager, State};
+
+pub struct Db(pub Mutex<Connection>);
+
+const SCHEMA_VERSION: i64 = 1;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Не удалось найти папку данных: {error}"))?;
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("Не удалось создать папку данных: {error}"))?;
+    Ok(directory.join("airpg.sqlite3"))
+}
+
+pub fn open(app: &AppHandle) -> Result<Connection, String> {
+    let path = db_path(app)?;
+    let connection = Connection::open(&path)
+        .map_err(|error| format!("Не удалось открыть базу {}: {error}", path.display()))?;
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|error| error.to_string())?;
+    migrate(&connection)?;
+    Ok(connection)
+}
+
+fn migrate(connection: &Connection) -> Result<(), String> {
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    connection
+        .execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS books (
+               id          TEXT PRIMARY KEY,
+               title       TEXT NOT NULL,
+               author      TEXT,
+               format      TEXT NOT NULL,
+               source_path TEXT,
+               chapter_count INTEGER NOT NULL,
+               words       INTEGER NOT NULL,
+               chars       INTEGER NOT NULL,
+               added_at    INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS book_chapters (
+               book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+               idx     INTEGER NOT NULL,
+               title   TEXT NOT NULL,
+               body    TEXT NOT NULL,
+               words   INTEGER NOT NULL,
+               PRIMARY KEY (book_id, idx)
+             );
+
+             CREATE TABLE IF NOT EXISTS reading_progress (
+               book_id    TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+               chapter    INTEGER NOT NULL DEFAULT 0,
+               scroll     REAL NOT NULL DEFAULT 0,
+               updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS campaigns (
+               id           TEXT PRIMARY KEY,
+               title        TEXT NOT NULL,
+               mode         TEXT NOT NULL,
+               book_id      TEXT REFERENCES books(id) ON DELETE SET NULL,
+               premise      TEXT,
+               chapter      INTEGER NOT NULL DEFAULT 0,
+               state_json   TEXT NOT NULL,
+               choices_json TEXT NOT NULL DEFAULT '[]',
+               provider_id  TEXT,
+               created_at   INTEGER NOT NULL,
+               updated_at   INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS turns (
+               id          TEXT PRIMARY KEY,
+               campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+               idx         INTEGER NOT NULL,
+               action      TEXT NOT NULL,
+               narration   TEXT NOT NULL,
+               choices_json TEXT NOT NULL DEFAULT '[]',
+               raw         TEXT,
+               created_at  INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_turns_campaign ON turns(campaign_id, idx);
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/* ----------------------------- models ----------------------------- */
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookSummary {
+    pub id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub format: String,
+    pub chapters: i64,
+    pub words: i64,
+    pub chars: i64,
+    pub added_at: i64,
+    pub progress_chapter: Option<i64>,
+    pub progress_scroll: Option<f64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookChapterMeta {
+    pub idx: i64,
+    pub title: String,
+    pub words: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookDetail {
+    pub book: BookSummary,
+    pub chapters: Vec<BookChapterMeta>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookText {
+    pub idx: i64,
+    pub title: String,
+    pub body: String,
+    pub chapters: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignSummary {
+    pub id: String,
+    pub title: String,
+    pub mode: String,
+    pub book_id: Option<String>,
+    pub book_title: Option<String>,
+    pub premise: Option<String>,
+    pub chapter: i64,
+    pub turns: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRecord {
+    pub idx: i64,
+    pub action: String,
+    pub narration: String,
+    pub choices: Value,
+    pub raw: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignDetail {
+    pub campaign: CampaignSummary,
+    pub state: Value,
+    pub choices: Value,
+    pub turns: Vec<TurnRecord>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub books: Vec<BookSummary>,
+    pub campaigns: Vec<CampaignSummary>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewCampaign {
+    pub title: String,
+    pub mode: String,
+    pub book_id: Option<String>,
+    pub premise: Option<String>,
+    pub state: Value,
+    pub choices: Value,
+}
+
+/* ----------------------------- rows ----------------------------- */
+
+fn book_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookSummary> {
+    Ok(BookSummary {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        author: row.get("author")?,
+        format: row.get("format")?,
+        chapters: row.get("chapter_count")?,
+        words: row.get("words")?,
+        chars: row.get("chars")?,
+        added_at: row.get("added_at")?,
+        progress_chapter: row.get("progress_chapter").unwrap_or(None),
+        progress_scroll: row.get("progress_scroll").unwrap_or(None),
+    })
+}
+
+fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
+    Ok(CampaignSummary {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        mode: row.get("mode")?,
+        book_id: row.get("book_id")?,
+        book_title: row.get("book_title").unwrap_or(None),
+        premise: row.get("premise")?,
+        chapter: row.get("chapter")?,
+        turns: row.get("turn_count").unwrap_or(0),
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+const BOOK_SELECT: &str = "SELECT b.id, b.title, b.author, b.format, b.chapter_count, b.words, b.chars,
+        b.added_at, p.chapter AS progress_chapter, p.scroll AS progress_scroll
+   FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id";
+
+const CAMPAIGN_SELECT: &str = "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
+        c.chapter, c.created_at, c.updated_at,
+        (SELECT COUNT(*) FROM turns t WHERE t.campaign_id = c.id) AS turn_count
+   FROM campaigns c LEFT JOIN books b ON b.id = c.book_id";
+
+/* ----------------------------- commands ----------------------------- */
+
+#[tauri::command]
+pub fn library_snapshot(db: State<'_, Db>) -> Result<Snapshot, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+
+    let mut books_stmt = connection
+        .prepare(&format!("{BOOK_SELECT} ORDER BY b.added_at DESC"))
+        .map_err(|error| error.to_string())?;
+    let books = books_stmt
+        .query_map([], book_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+
+    let mut campaigns_stmt = connection
+        .prepare(&format!("{CAMPAIGN_SELECT} ORDER BY c.updated_at DESC"))
+        .map_err(|error| error.to_string())?;
+    let campaigns = campaigns_stmt
+        .query_map([], campaign_row)
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+
+    Ok(Snapshot { books, campaigns })
+}
+
+#[tauri::command]
+pub fn book_import(db: State<'_, Db>, path: String) -> Result<BookSummary, String> {
+    let file = std::path::PathBuf::from(&path);
+    let bytes = std::fs::read(&file).map_err(|error| format!("Не удалось прочитать файл: {error}"))?;
+    let parsed = crate::books::parse(&file, &bytes)?;
+
+    let id = new_id();
+    let added_at = now_ms();
+    let format = file
+        .extension()
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "txt".to_string());
+    let words: i64 = parsed
+        .chapters
+        .iter()
+        .map(|chapter| chapter.body.split_whitespace().count() as i64)
+        .sum();
+    let chars: i64 = parsed
+        .chapters
+        .iter()
+        .map(|chapter| chapter.body.chars().count() as i64)
+        .sum();
+    let title = parsed.title.clone();
+
+    let mut connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO books (id, title, author, format, source_path, chapter_count, words, chars, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                title,
+                parsed.author,
+                format,
+                path,
+                parsed.chapters.len() as i64,
+                words,
+                chars,
+                added_at
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+
+    for (index, chapter) in parsed.chapters.iter().enumerate() {
+        transaction
+            .execute(
+                "INSERT INTO book_chapters (book_id, idx, title, body, words) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    index as i64,
+                    chapter.title,
+                    chapter.body,
+                    chapter.body.split_whitespace().count() as i64
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+
+    let book = connection
+        .query_row(
+            &format!("{BOOK_SELECT} WHERE b.id = ?1"),
+            params![id],
+            book_row,
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(book)
+}
+
+#[tauri::command]
+pub fn book_detail(db: State<'_, Db>, book_id: String) -> Result<BookDetail, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let book = connection
+        .query_row(
+            &format!("{BOOK_SELECT} WHERE b.id = ?1"),
+            params![book_id],
+            book_row,
+        )
+        .map_err(|error| format!("Книга не найдена: {error}"))?;
+
+    let mut statement = connection
+        .prepare("SELECT idx, title, words FROM book_chapters WHERE book_id = ?1 ORDER BY idx")
+        .map_err(|error| error.to_string())?;
+    let chapters = statement
+        .query_map(params![book_id], |row| {
+            Ok(BookChapterMeta {
+                idx: row.get(0)?,
+                title: row.get(1)?,
+                words: row.get(2)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+
+    Ok(BookDetail { book, chapters })
+}
+
+#[tauri::command]
+pub fn book_chapter(db: State<'_, Db>, book_id: String, idx: i64) -> Result<BookText, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let chapters: i64 = connection
+        .query_row(
+            "SELECT chapter_count FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Книга не найдена: {error}"))?;
+    let clamped = idx.clamp(0, (chapters - 1).max(0));
+
+    let (title, body) = connection
+        .query_row(
+            "SELECT title, body FROM book_chapters WHERE book_id = ?1 AND idx = ?2",
+            params![book_id, clamped],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(|error| format!("Глава не найдена: {error}"))?;
+
+    Ok(BookText {
+        idx: clamped,
+        title,
+        body,
+        chapters,
+    })
+}
+
+#[tauri::command]
+pub fn book_delete(db: State<'_, Db>, book_id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute("DELETE FROM books WHERE id = ?1", params![book_id])
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn book_progress(
+    db: State<'_, Db>,
+    book_id: String,
+    chapter: i64,
+    scroll: f64,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute(
+            "INSERT INTO reading_progress (book_id, chapter, scroll, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(book_id) DO UPDATE SET chapter = excluded.chapter, scroll = excluded.scroll, updated_at = excluded.updated_at",
+            params![book_id, chapter, scroll, now_ms()],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<CampaignSummary, String> {
+    if input.title.trim().is_empty() {
+        return Err("Название кампании не может быть пустым".to_string());
+    }
+    let referential_error = match (&input.mode[..], &input.book_id) {
+        ("book", None) => Some("Для режима «по книге» нужна книга"),
+        _ => None,
+    };
+    if let Some(message) = referential_error {
+        return Err(message.to_string());
+    }
+
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let id = new_id();
+    let timestamp = now_ms();
+    connection
+        .execute(
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, state_json, choices_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?8)",
+            params![
+                id,
+                input.title.trim(),
+                input.mode,
+                input.book_id,
+                input.premise,
+                serde_json::to_string(&input.state).unwrap_or_else(|_| "{}".to_string()),
+                serde_json::to_string(&input.choices).unwrap_or_else(|_| "[]".to_string()),
+                timestamp
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+
+    connection
+        .query_row(
+            &format!("{CAMPAIGN_SELECT} WHERE c.id = ?1"),
+            params![id],
+            campaign_row,
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn campaign_detail(db: State<'_, Db>, campaign_id: String) -> Result<CampaignDetail, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let campaign = connection
+        .query_row(
+            &format!("{CAMPAIGN_SELECT} WHERE c.id = ?1"),
+            params![campaign_id],
+            campaign_row,
+        )
+        .map_err(|error| format!("Кампания не найдена: {error}"))?;
+
+    let (state_json, choices_json): (String, String) = connection
+        .query_row(
+            "SELECT state_json, choices_json FROM campaigns WHERE id = ?1",
+            params![campaign_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| error.to_string())?;
+
+    let mut statement = connection
+        .prepare(
+            "SELECT idx, action, narration, choices_json, raw, created_at
+               FROM turns WHERE campaign_id = ?1 ORDER BY idx",
+        )
+        .map_err(|error| error.to_string())?;
+    let turns = statement
+        .query_map(params![campaign_id], |row| {
+            let choices: String = row.get(3)?;
+            Ok(TurnRecord {
+                idx: row.get(0)?,
+                action: row.get(1)?,
+                narration: row.get(2)?,
+                choices: serde_json::from_str(&choices).unwrap_or(Value::Array(vec![])),
+                raw: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+
+    Ok(CampaignDetail {
+        campaign,
+        state: serde_json::from_str(&state_json).unwrap_or(Value::Null),
+        choices: serde_json::from_str(&choices_json).unwrap_or(Value::Array(vec![])),
+        turns,
+    })
+}
+
+#[tauri::command]
+pub fn campaign_save(
+    db: State<'_, Db>,
+    campaign_id: String,
+    state: Value,
+    choices: Value,
+    chapter: Option<i64>,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute(
+            "UPDATE campaigns SET state_json = ?2, choices_json = ?3,
+                chapter = COALESCE(?4, chapter), updated_at = ?5
+              WHERE id = ?1",
+            params![
+                campaign_id,
+                serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string()),
+                serde_json::to_string(&choices).unwrap_or_else(|_| "[]".to_string()),
+                chapter,
+                now_ms()
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn campaign_delete(db: State<'_, Db>, campaign_id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute("DELETE FROM campaigns WHERE id = ?1", params![campaign_id])
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn turn_append(
+    db: State<'_, Db>,
+    campaign_id: String,
+    action: String,
+    narration: String,
+    choices: Value,
+    raw: Option<String>,
+) -> Result<TurnRecord, String> {
+    let mut connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    append_turn(&mut connection, &campaign_id, action, narration, choices, raw)
+}
+
+/// Appends a turn inside a transaction: the index is derived from the current
+/// maximum, so two quick saves cannot collide on the same number.
+fn append_turn(
+    connection: &mut Connection,
+    campaign_id: &str,
+    action: String,
+    narration: String,
+    choices: Value,
+    raw: Option<String>,
+) -> Result<TurnRecord, String> {
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+
+    let idx: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(MAX(idx) + 1, 0) FROM turns WHERE campaign_id = ?1",
+            params![campaign_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let id = new_id();
+    let created_at = now_ms();
+    let choices_json = serde_json::to_string(&choices).unwrap_or_else(|_| "[]".to_string());
+
+    transaction
+        .execute(
+            "INSERT INTO turns (id, campaign_id, idx, action, narration, choices_json, raw, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, campaign_id, idx, action, narration, choices_json, raw, created_at],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+            params![campaign_id, created_at],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+
+    Ok(TurnRecord {
+        idx,
+        action,
+        narration,
+        choices,
+        raw,
+        created_at,
+    })
+}
+
+// `OptionalExtension` is used by the row helpers above through `get`.
+#[allow(dead_code)]
+fn _assert_optional_extension(connection: &Connection) -> Option<i64> {
+    connection
+        .query_row("SELECT 1", [], |row| row.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrate(&connection).unwrap();
+        connection
+    }
+
+    fn seed_campaign(connection: &Connection) -> String {
+        let id = "campaign-1".to_string();
+        connection
+            .execute(
+                "INSERT INTO campaigns (id, title, mode, state_json, choices_json, created_at, updated_at)
+                 VALUES (?1, 'Test', 'original', '{}', '[]', 1, 1)",
+                params![id],
+            )
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn turns_are_numbered_and_deleted_with_the_campaign() {
+        let mut connection = memory();
+        let campaign = seed_campaign(&connection);
+
+        let first = append_turn(
+            &mut connection,
+            &campaign,
+            "Действие".to_string(),
+            "Проза".to_string(),
+            serde_json::json!([{"text": "Дальше"}]),
+            None,
+        )
+        .unwrap();
+        let second = append_turn(
+            &mut connection,
+            &campaign,
+            "Ещё".to_string(),
+            "Ещё проза".to_string(),
+            serde_json::json!([]),
+            Some("raw".to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(first.idx, 0);
+        assert_eq!(second.idx, 1);
+
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM turns WHERE campaign_id = ?1",
+                params![campaign],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+
+        connection
+            .execute("DELETE FROM campaigns WHERE id = ?1", params![campaign])
+            .unwrap();
+        let left: i64 = connection
+            .query_row("SELECT COUNT(*) FROM turns", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn deleting_a_book_removes_its_chapters_and_progress() {
+        let connection = memory();
+        connection
+            .execute(
+                "INSERT INTO books (id, title, format, chapter_count, words, chars, added_at)
+                 VALUES ('b1', 'Book', 'txt', 1, 10, 50, 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO book_chapters (book_id, idx, title, body, words) VALUES ('b1', 0, 'One', 'text', 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO reading_progress (book_id, chapter, scroll, updated_at) VALUES ('b1', 0, 0, 1)",
+                [],
+            )
+            .unwrap();
+
+        connection.execute("DELETE FROM books WHERE id = 'b1'", []).unwrap();
+
+        let chapters: i64 = connection
+            .query_row("SELECT COUNT(*) FROM book_chapters", [], |row| row.get(0))
+            .unwrap();
+        let progress: i64 = connection
+            .query_row("SELECT COUNT(*) FROM reading_progress", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(chapters, 0);
+        assert_eq!(progress, 0);
+    }
+
+    #[test]
+    fn migration_is_idempotent() {
+        let connection = memory();
+        migrate(&connection).unwrap();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+}

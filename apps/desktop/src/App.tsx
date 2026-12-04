@@ -1,17 +1,28 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { createTranslator, type MessageKey } from '@airpg/ui'
+import { confirm } from '@tauri-apps/plugin-dialog'
+import { createTranslator } from '@airpg/ui'
 import { applyPreferences, loadPreferences, savePreferences, type Preferences, type Theme } from './app/preferences'
 import type { Screen, SettingsTab } from './app/types'
 import { MenuBar } from './components/MenuBar'
+import { NewCampaignDialog } from './components/NewCampaignDialog'
 import { SideRail } from './components/SideRail'
 import { TitleBar } from './components/TitleBar'
 import { Toast } from './components/Toast'
-import { demoContent } from './lib/demo'
+import {
+  deleteBook,
+  deleteCampaign,
+  librarySnapshot,
+  pickAndImportBooks,
+  type BookSummary,
+  type CampaignSummary,
+  type Snapshot,
+} from './lib/library'
 import { getPlatformInfo, openDevTools, setMenuLanguage, type PlatformInfo } from './lib/tauri'
 import { GameScreen } from './screens/GameScreen'
-import { LibraryScreen } from './screens/LibraryScreen'
+import { LibraryScreen, type LibraryTab } from './screens/LibraryScreen'
+import { ReaderScreen } from './screens/ReaderScreen'
 import { SettingsScreen } from './screens/SettingsScreen'
 
 const THEME_CYCLE: readonly Theme[] = ['dark', 'sepia', 'light']
@@ -43,16 +54,42 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable
 }
 
+async function askConfirm(message: string, title: string): Promise<boolean> {
+  try {
+    return await confirm(message, { title, kind: 'warning' })
+  } catch {
+    return window.confirm(message)
+  }
+}
+
 export function App() {
   const [preferences, setPreferences] = useState<Preferences>(() => loadPreferences())
   const [screen, setScreen] = useState<Screen>('library')
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance')
   const [platform, setPlatform] = useState<PlatformInfo | null>(null)
-  const [toastKey, setToastKey] = useState<MessageKey | null>(null)
+  const [toast, setToast] = useState<string | null>(null)
+
+  const [snapshot, setSnapshot] = useState<Snapshot>({ books: [], campaigns: [] })
+  const [snapshotReady, setSnapshotReady] = useState(false)
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>('campaigns')
+  const [activeCampaign, setActiveCampaign] = useState<string | null>(null)
+  const [activeBook, setActiveBook] = useState<string | null>(null)
+  const [newCampaignOpen, setNewCampaignOpen] = useState(false)
+  const [busy, setBusy] = useState<string | null>(null)
 
   const t = useMemo(() => createTranslator(preferences.locale), [preferences.locale])
-  const demo = useMemo(() => demoContent(preferences.locale), [preferences.locale])
   const isMac = platform?.os === 'macos'
+
+  const reloadLibrary = useCallback(async () => {
+    try {
+      const next = await librarySnapshot()
+      setSnapshot(next)
+    } catch {
+      /* Rust side unavailable (browser preview) — keep the last snapshot. */
+    } finally {
+      setSnapshotReady(true)
+    }
+  }, [])
 
   useEffect(() => {
     applyPreferences(preferences)
@@ -75,28 +112,108 @@ export function App() {
     }
   }, [])
 
+  useEffect(() => {
+    void reloadLibrary()
+  }, [reloadLibrary])
+
+  // Coming back from the reader or the game screen must show fresh counters,
+  // turn counts and reading progress.
+  useEffect(() => {
+    if (screen === 'library') void reloadLibrary()
+  }, [screen, reloadLibrary])
+
   const update = useCallback((patch: Partial<Preferences>) => {
     setPreferences((previous) => ({ ...previous, ...patch }))
   }, [])
+
+  const importBooks = useCallback(async () => {
+    if (busy) return
+    setBusy(t('library.importing'))
+    try {
+      const { books, errors } = await pickAndImportBooks()
+      if (books.length > 0) {
+        await reloadLibrary()
+        setLibraryTab('books')
+        setToast(t('library.imported', { count: books.length }))
+      }
+      if (errors.length > 0) {
+        setToast(t('library.importFailed', { message: errors[0] }))
+      } else if (books.length === 0) {
+        setToast(null)
+      }
+    } catch (reason) {
+      setToast(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setBusy(null)
+    }
+  }, [busy, reloadLibrary, t])
+
+  const openCampaign = useCallback((id: string) => {
+    setActiveCampaign(id)
+    setScreen('game')
+  }, [])
+
+  const openBook = useCallback((id: string) => {
+    setActiveBook(id)
+    setScreen('reader')
+  }, [])
+
+  const removeCampaign = useCallback(
+    async (campaign: CampaignSummary) => {
+      const ok = await askConfirm(t('library.deleteCampaignConfirm', { title: campaign.title }), t('common.delete'))
+      if (!ok) return
+      try {
+        await deleteCampaign(campaign.id)
+        if (activeCampaign === campaign.id) {
+          setActiveCampaign(null)
+          setScreen('library')
+        }
+        await reloadLibrary()
+        setToast(t('library.deleted'))
+      } catch (reason) {
+        setToast(reason instanceof Error ? reason.message : String(reason))
+      }
+    },
+    [activeCampaign, reloadLibrary, t],
+  )
+
+  const removeBook = useCallback(
+    async (book: BookSummary) => {
+      const ok = await askConfirm(t('library.deleteBookConfirm', { title: book.title }), t('common.delete'))
+      if (!ok) return
+      try {
+        await deleteBook(book.id)
+        if (activeBook === book.id) {
+          setActiveBook(null)
+          setScreen('library')
+        }
+        await reloadLibrary()
+        setToast(t('library.deleted'))
+      } catch (reason) {
+        setToast(reason instanceof Error ? reason.message : String(reason))
+      }
+    },
+    [activeBook, reloadLibrary, t],
+  )
 
   /** Single entry point for both the in-app menu bar and the native macOS menu. */
   const handleMenuAction = useCallback(
     (action: string) => {
       switch (action) {
         case 'new_campaign':
-          setToastKey('toast.newCampaign')
+          setNewCampaignOpen(true)
           break
         case 'import_book':
-          setToastKey('toast.importBook')
+          void importBooks()
           break
         case 'save':
-          setToastKey('toast.save')
+          setToast(t('toast.autoSaved'))
           break
         case 'rewind':
-          setToastKey('toast.rewind')
+          setToast(t('toast.rewind'))
           break
         case 'proceed':
-          setToastKey('toast.proceed')
+          setToast(t('toast.proceed'))
           break
         case 'theme_dark':
           update({ theme: 'dark' })
@@ -142,7 +259,7 @@ export function App() {
           break
       }
     },
-    [update],
+    [importBooks, t, update],
   )
 
   useEffect(() => {
@@ -162,6 +279,21 @@ export function App() {
     }
   }, [handleMenuAction])
 
+  const navigate = useCallback(
+    (next: Screen) => {
+      if (next === 'game') {
+        const target = activeCampaign ?? snapshot.campaigns[0]?.id ?? null
+        if (!target) {
+          setToast(t('game.noCampaign'))
+          return
+        }
+        setActiveCampaign(target)
+      }
+      setScreen(next)
+    },
+    [activeCampaign, snapshot.campaigns, t],
+  )
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'F12') {
@@ -178,7 +310,7 @@ export function App() {
           case 'Digit2':
           case 'Digit3':
             event.preventDefault()
-            setScreen(event.code === 'Digit1' ? 'library' : event.code === 'Digit2' ? 'game' : 'settings')
+            navigate(event.code === 'Digit1' ? 'library' : event.code === 'Digit2' ? 'game' : 'settings')
             return
           case 'KeyN':
             event.preventDefault()
@@ -229,30 +361,57 @@ export function App() {
 
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [handleMenuAction])
-  const dismissToast = useCallback(() => setToastKey(null), [])
+  }, [handleMenuAction, navigate])
+
+  const dismissToast = useCallback(() => setToast(null), [])
+  const activeCampaignTitle = snapshot.campaigns.find((item) => item.id === activeCampaign)?.title
 
   return (
     <div className="app">
-      <TitleBar t={t} isMac={isMac} subtitle={screen === 'game' ? demo.campaigns[0].title : undefined} />
+      <TitleBar t={t} isMac={isMac} subtitle={screen === 'game' ? activeCampaignTitle : undefined} />
 
       {isMac ? null : <MenuBar t={t} theme={preferences.theme} onAction={handleMenuAction} />}
 
       <div className="app__body">
-        <SideRail t={t} screen={screen} onNavigate={setScreen} version={platform?.version ?? null} />
+        <SideRail t={t} screen={screen === 'reader' ? 'library' : screen} onNavigate={navigate} version={platform?.version ?? null} />
 
         <main className="app__main">
           {screen === 'library' ? (
             <LibraryScreen
               t={t}
-              content={demo}
-              onOpen={() => setScreen('game')}
-              onNew={() => setToastKey('toast.newCampaign')}
-              onImport={() => setToastKey('toast.importBook')}
+              snapshot={snapshot}
+              tab={libraryTab}
+              onTab={setLibraryTab}
+              onOpenCampaign={openCampaign}
+              onOpenBook={openBook}
+              onNew={() => setNewCampaignOpen(true)}
+              onImport={() => void importBooks()}
+              onDeleteCampaign={(campaign) => void removeCampaign(campaign)}
+              onDeleteBook={(book) => void removeBook(book)}
+              busy={busy}
+              ready={snapshotReady}
             />
           ) : null}
 
-          {screen === 'game' ? <GameScreen t={t} content={demo} onBack={() => setScreen('library')} /> : null}
+          {screen === 'reader' && activeBook ? (
+            <ReaderScreen t={t} bookId={activeBook} onBack={() => setScreen('library')} />
+          ) : null}
+
+          {screen === 'game' && activeCampaign ? (
+            <GameScreen
+              t={t}
+              campaignId={activeCampaign}
+              locale={preferences.locale}
+              onBack={() => {
+                setScreen('library')
+                void reloadLibrary()
+              }}
+              onNeedSettings={() => {
+                setSettingsTab('providers')
+                setScreen('settings')
+              }}
+            />
+          ) : null}
 
           {screen === 'settings' ? (
             <SettingsScreen
@@ -267,7 +426,21 @@ export function App() {
         </main>
       </div>
 
-      <Toast message={toastKey ? t(toastKey) : null} onDismiss={dismissToast} />
+      {newCampaignOpen ? (
+        <NewCampaignDialog
+          t={t}
+          locale={preferences.locale}
+          books={snapshot.books}
+          onClose={() => setNewCampaignOpen(false)}
+          onCreated={(campaign) => {
+            setNewCampaignOpen(false)
+            void reloadLibrary()
+            openCampaign(campaign.id)
+          }}
+        />
+      ) : null}
+
+      <Toast message={toast} onDismiss={dismissToast} />
     </div>
   )
 }

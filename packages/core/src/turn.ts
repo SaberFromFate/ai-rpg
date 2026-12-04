@@ -9,6 +9,7 @@ import type {
 } from './chat'
 import { buildMessages, buildSystemPrompt } from './prompt'
 import { reconcileState } from './reconcile'
+import { sanitizeNarration } from './sanitize'
 import { executeTool, selectTools, toolMessages, toolSpecs } from './tools'
 import { cloneState } from './types'
 
@@ -18,36 +19,6 @@ const DEFAULT_MAX_TOOL_CALLS = 12
 const NUDGE_MESSAGE =
   'Ты закончил описание сцены, но не предложил игроку действия. ' +
   'Вызови choices.offer с 3–4 конкретными вариантами прямо сейчас. Новый текст не пиши.'
-
-/**
- * Models sometimes echo their tool calls into the prose, including multi-line
- * JSON. Those blocks are protocol noise, not story — drop them whole.
- */
-function sanitizeNarration(text: string): string {
-  const output: string[] = []
-  let skipDepth = 0
-  let skipping = false
-
-  for (const line of text.split('\n')) {
-    if (!skipping && /^\s*[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*\s*\(/.test(line)) {
-      skipping = true
-      skipDepth = 0
-    }
-
-    if (skipping) {
-      for (const char of line) {
-        if (char === '(') skipDepth += 1
-        else if (char === ')') skipDepth -= 1
-      }
-      if (skipDepth <= 0) skipping = false
-      continue
-    }
-
-    output.push(line)
-  }
-
-  return output.join('\n').replace(/\n{3,}/g, '\n\n').trim()
-}
 
 /**
  * Runs one turn: model → tool calls → tool results → model, until the model

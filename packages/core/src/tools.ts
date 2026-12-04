@@ -1,5 +1,5 @@
 import type { ChatMessage, ToolContext, ToolDefinition, ToolInvocation } from './chat'
-import type { Choice, FactKind, ToolCall } from './types'
+import type { Choice, FactKind, ScenePlan, ToolCall } from './types'
 
 const FACT_KINDS: readonly FactKind[] = ['world', 'npc', 'item', 'event']
 
@@ -233,6 +233,61 @@ export const worldMove: ToolDefinition = {
   },
 }
 
+export const scenePlan: ToolDefinition = {
+  name: 'scene.plan',
+  description:
+    'Describe what happens in this scene: the outcome, mandatory beats, tone and the player choices. ' +
+    'Calling this ends the turn. Do not write prose.',
+  parameters: {
+    type: 'object',
+    properties: {
+      outcome: { type: 'string', description: 'What happened, facts only, 1–3 sentences' },
+      beats: {
+        type: 'array',
+        description: '3–5 mandatory story beats the narrator must cover, in order',
+        items: { type: 'string' },
+      },
+      tone: { type: 'string', description: 'Mood and pacing hint' },
+      forbid: {
+        type: 'array',
+        description: 'What the narrator must not do in this scene',
+        items: { type: 'string' },
+      },
+      choices: {
+        type: 'array',
+        description: '3–4 actions offered to the player',
+        items: {
+          type: 'object',
+          properties: { text: { type: 'string' }, hint: { type: 'string' } },
+          required: ['text'],
+        },
+      },
+    },
+    required: ['outcome', 'beats', 'choices'],
+  },
+  run(args, context) {
+    const outcome = asString(args.outcome, 'outcome')
+    const beats = Array.isArray(args.beats)
+      ? args.beats
+          .filter((beat): beat is string => typeof beat === 'string' && beat.trim().length > 0)
+          .map((beat) => beat.trim())
+      : []
+    if (beats.length === 0) throw new Error('Нужен хотя бы один beat сцены')
+
+    const choices = parseChoices(args.choices)
+    const plan: ScenePlan = { outcome, beats, choices }
+    if (typeof args.tone === 'string' && args.tone.trim()) plan.tone = args.tone.trim()
+    if (Array.isArray(args.forbid)) {
+      const forbid = args.forbid.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      if (forbid.length > 0) plan.forbid = forbid
+    }
+
+    context.plan = plan
+    context.choices.splice(0, context.choices.length, ...choices)
+    return { accepted: true, beats: beats.length, choices: choices.length }
+  },
+}
+
 const BASE_TOOLS: ToolDefinition[] = [
   diceRoll,
   choicesOffer,
@@ -256,6 +311,14 @@ export function selectTools(modules: ToolModules): ToolDefinition[] {
     ...(modules.stats ? STAT_TOOLS : []),
     ...(modules.inventory ? INVENTORY_TOOLS : []),
   ]
+}
+
+/**
+ * Director mode: the model plans the scene through `scene.plan` instead of
+ * writing prose. `choices.offer` is replaced by the choices inside the plan.
+ */
+export function selectDirectorTools(modules: ToolModules): ToolDefinition[] {
+  return [...selectTools(modules).filter((tool) => tool.name !== 'choices.offer'), scenePlan]
 }
 
 /** OpenAI-compatible tool schema array. */
