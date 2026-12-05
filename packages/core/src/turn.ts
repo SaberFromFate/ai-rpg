@@ -142,6 +142,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
 
   for (let round = 1; round <= maxRounds; round += 1) {
     rounds = round
+    options.onRound?.(round)
 
     const response = await options.client.chat({
       messages,

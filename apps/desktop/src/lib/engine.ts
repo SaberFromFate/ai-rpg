@@ -90,6 +90,8 @@ export interface SceneRequest {
   tools?: boolean
   onDelta?: (text: string) => void
   onTool?: (invocation: ToolInvocation) => void
+  /** A new tool round started: the streamed draft is no longer the current scene. */
+  onRound?: (round: number) => void
   /** Called when a failed tool attempt has to be retried as plain narration. */
   onStreamReset?: () => void
 }
@@ -146,6 +148,7 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
         temperature: request.provider.temperature,
         maxTokens: request.provider.maxTokens,
         onTool: request.onTool,
+        onRound: request.onRound,
       })
 
       if (result.narration.trim()) {

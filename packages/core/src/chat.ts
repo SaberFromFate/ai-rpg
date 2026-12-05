@@ -59,6 +59,8 @@ export interface TurnOptions {
   language?: 'ru' | 'en'
   /** Notified as soon as a tool has been executed, for live UI feedback. */
   onTool?: (invocation: ToolInvocation) => void
+  /** Called before each model round; the UI drops the previous draft's stream. */
+  onRound?: (round: number) => void
   tools?: ToolDefinition[]
   maxRounds?: number
   maxToolCalls?: number

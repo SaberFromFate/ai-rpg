@@ -291,6 +291,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
             setPending((current) =>
               current ? { ...current, tools: [...current.tools, invocation] } : current,
             ),
+          onRound: () => setPending((current) => (current ? { ...current, text: '' } : current)),
           onStreamReset: () => setPending((current) => (current ? { ...current, text: '' } : current)),
         })
 
