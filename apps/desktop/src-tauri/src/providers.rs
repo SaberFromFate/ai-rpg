@@ -76,6 +76,31 @@ struct ChatDelta {
     text: String,
 }
 
+/// Converts one stored tool call into the OpenAI-compatible message shape.
+/// Accepts both the flat engine form and an already-correct nested value.
+fn normalize_tool_call(call: &Value, index: usize) -> Value {
+    if call.get("type").is_some() {
+        return call.clone();
+    }
+    let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+    let arguments = call
+        .get("arguments")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("{}");
+    let id = call
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("call_{index}"));
+    json!({
+        "id": id,
+        "type": "function",
+        "function": { "name": name, "arguments": arguments }
+    })
+}
+
 fn truncate(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= BODY_PREVIEW {
@@ -196,7 +221,15 @@ pub async fn provider_chat(
                 value["name"] = json!(name);
             }
             if !message.tool_calls.is_empty() {
-                value["tool_calls"] = Value::Array(message.tool_calls.clone());
+                // The engine stores calls as `{id,name,arguments}`; OpenAI-compatible
+                // servers require the nested `{id,type,function:{name,arguments}}` shape.
+                let normalized: Vec<Value> = message
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| normalize_tool_call(call, index))
+                    .collect();
+                value["tool_calls"] = Value::Array(normalized);
             }
             value
         })
@@ -363,6 +396,18 @@ pub async fn provider_chat(
             if text.is_empty() && calls.is_empty() {
                 return Err(format!("Провайдер вернул пустой ответ: {}", truncate(&raw)));
             }
+        }
+    }
+
+    // llama.cpp usually returns an id, but not every OpenAI-compatible server
+    // does; without one the `tool` reply cannot be matched back on the next round.
+    calls.retain(|_, call| !call.name.is_empty());
+    for (index, call) in calls.iter_mut() {
+        if call.id.is_empty() {
+            call.id = format!("call_{index}");
+        }
+        if call.arguments.trim().is_empty() {
+            call.arguments = "{}".to_string();
         }
     }
 

@@ -18,6 +18,8 @@ export interface ChatRequest {
   maxTokens?: number
   /** `required` forces at least one call; `{name}` forces one specific tool. */
   toolChoice?: ToolChoice
+  /** Set to false for internal calls (audit, nudge) that must not stream. */
+  stream?: boolean
 }
 
 export interface ChatResponse {
@@ -51,6 +53,12 @@ export interface TurnOptions {
   /** Prior conversation (system prompt excluded; assembled by the caller). */
   history: ChatMessage[]
   playerAction: string
+  /** Canon text (book excerpt, premise) appended as an extra system message. */
+  context?: string
+  /** Prose language; rules stay in the prompt's own language. */
+  language?: 'ru' | 'en'
+  /** Notified as soon as a tool has been executed, for live UI feedback. */
+  onTool?: (invocation: ToolInvocation) => void
   tools?: ToolDefinition[]
   maxRounds?: number
   maxToolCalls?: number
@@ -82,6 +90,8 @@ export interface TurnResult {
 
 export interface ToolInvocation {
   round: number
+  /** Provider call id, needed to pair the result with the assistant message. */
+  callId?: string
   name: string
   arguments: string
   ok: boolean

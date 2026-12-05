@@ -88,6 +88,18 @@ export const en = {
   'campaign.needBook': 'Choose a book.',
   'campaign.create': 'Start',
   'campaign.creating': 'Starting…',
+  'campaign.field.modules': 'Tools',
+  'campaign.field.modulesHint':
+    'The model changes the world only through these tools. Turn a module off if you want the story without it.',
+
+  'module.dice': 'Dice',
+  'module.diceHint': 'Skill checks with a d20 and an attribute modifier',
+  'module.stats': 'Stats',
+  'module.statsHint': 'Hit points and attributes change through tools',
+  'module.inventory': 'Inventory',
+  'module.inventoryHint': 'Items are gained and lost explicitly',
+  'module.world': 'World',
+  'module.worldHint': 'NPCs, quests, flags and the in-game clock',
 
   'game.back': 'Library',
   'game.chapters': 'Chapters',
@@ -105,14 +117,46 @@ export const en = {
   'game.provider': 'Model',
   'game.setupProvider': 'Set up a provider',
   'game.noCampaign': 'No campaign yet — create one first.',
+  'game.modules': 'Tools',
+  'game.modulesHint': 'Switch tools on and off for this campaign. The change applies to the next turn.',
 
   'sidebar.character': 'Character',
   'sidebar.level': 'Level {level}',
   'sidebar.hp': 'Vitality',
   'sidebar.stats': 'Attributes',
   'sidebar.inventory': 'Inventory',
+  'sidebar.npcs': 'People',
+  'sidebar.quests': 'Quests',
+  'sidebar.flags': 'World flags',
   'sidebar.journal': 'Journal',
   'sidebar.empty': 'Nothing here yet',
+
+  'world.attitude.ally': 'Ally',
+  'world.attitude.friendly': 'Friendly',
+  'world.attitude.neutral': 'Neutral',
+  'world.attitude.wary': 'Wary',
+  'world.attitude.hostile': 'Hostile',
+
+  'tool.dice': 'Check',
+  'tool.diceResult': '{stat}: {total} vs DC {dc} — {outcome}',
+  'tool.success': 'success',
+  'tool.failure': 'failure',
+  'tool.character': 'Character',
+  'tool.characterStat': 'Attribute changed',
+  'tool.hpDelta': 'HP {delta}',
+  'tool.inventoryAdd': 'Obtained',
+  'tool.inventoryRemove': 'Lost',
+  'tool.inventoryList': 'Inventory check',
+  'tool.fact': 'Fact',
+  'tool.journal': 'Journal',
+  'tool.move': 'Moved',
+  'tool.flag': 'Flag',
+  'tool.time': 'Time',
+  'tool.minutes': '+{count} min',
+  'tool.npc': 'NPC',
+  'tool.quest': 'Quest',
+  'tool.choices': 'Choices',
+  'tool.variants': '{count} options',
 
   'settings.title': 'Settings',
   'settings.tab.appearance': 'Appearance',
@@ -140,7 +184,7 @@ export const en = {
   'settings.about.version': 'Version',
   'settings.about.platform': 'Platform',
   'settings.about.stage': 'Development stage',
-  'settings.about.stageValue': 'Stage 3 — library and book import',
+  'settings.about.stageValue': 'Stage 4 — game tools',
   'settings.about.description':
     'A desktop narrative RPG: a language model writes the story, the engine keeps the state honest. One provider connection works for both a cloud API key and a local server address.',
 
@@ -202,7 +246,7 @@ export const en = {
   'toast.save': 'Saves arrive with the turn engine (stage 2).',
   'toast.rewind': 'Rewind is not implemented yet.',
   'toast.proceed': 'Open a campaign to continue the story.',
-  'toast.about': 'AI RPG · stage 3',
+  'toast.about': 'AI RPG · stage 4',
 }
 
 export type Messages = typeof en

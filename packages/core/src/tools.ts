@@ -1,5 +1,13 @@
 import type { ChatMessage, ToolContext, ToolDefinition, ToolInvocation } from './chat'
-import type { Choice, FactKind, ScenePlan, ToolCall } from './types'
+import type {
+  Choice,
+  FactKind,
+  FlagValue,
+  QuestStatus,
+  ScenePlan,
+  ToolCall,
+  ToolModules,
+} from './types'
 
 const FACT_KINDS: readonly FactKind[] = ['world', 'npc', 'item', 'event']
 
@@ -233,6 +241,147 @@ export const worldMove: ToolDefinition = {
   },
 }
 
+export const npcUpdate: ToolDefinition = {
+  name: 'npc.update',
+  description:
+    'Create or update a non-player character the player has met: role, attitude and a note that must survive future turns. ' +
+    'Use the same name to update an existing NPC.',
+  parameters: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      role: { type: 'string', description: 'Who they are, e.g. "трактирщик"' },
+      attitude: {
+        type: 'integer',
+        description: 'How they feel about the player: −2 hostile, 0 neutral, +2 allied',
+      },
+      notes: { type: 'string', description: 'What the player learned or promised' },
+    },
+    required: ['name'],
+  },
+  run(args, context) {
+    const name = asString(args.name, 'name')
+    const attitude = args.attitude === undefined ? undefined : Math.max(-2, Math.min(2, Math.round(asNumber(args.attitude, 'attitude'))))
+    const role = typeof args.role === 'string' ? args.role.trim() : ''
+    const notes = typeof args.notes === 'string' ? args.notes.trim() : ''
+
+    const existing = context.state.npcs.find((npc) => npc.name.toLowerCase() === name.toLowerCase())
+    if (existing) {
+      if (role) existing.role = role
+      if (attitude !== undefined) existing.attitude = attitude
+      if (notes) existing.notes = notes
+      existing.updatedTurn = context.state.turn + 1
+      return { npc: { ...existing } }
+    }
+
+    const npc = {
+      name,
+      ...(role ? { role } : {}),
+      attitude: attitude ?? 0,
+      ...(notes ? { notes } : {}),
+      updatedTurn: context.state.turn + 1,
+    }
+    context.state.npcs.push(npc)
+    return { npc: { ...npc } }
+  },
+}
+
+const QUEST_STATUSES: readonly QuestStatus[] = ['active', 'done', 'failed']
+
+export const questLog: ToolDefinition = {
+  name: 'quest.log',
+  description:
+    'Add or update a quest (goal, promise or mystery). Use the same title to change its status or notes. ' +
+    'Close quests with status "done" or "failed" — do not leave finished goals active.',
+  parameters: {
+    type: 'object',
+    properties: {
+      title: { type: 'string' },
+      status: { type: 'string', enum: ['active', 'done', 'failed'] },
+      notes: { type: 'string' },
+    },
+    required: ['title'],
+  },
+  run(args, context) {
+    const title = asString(args.title, 'title')
+    const status: QuestStatus = QUEST_STATUSES.includes(args.status as QuestStatus)
+      ? (args.status as QuestStatus)
+      : 'active'
+    const notes = typeof args.notes === 'string' ? args.notes.trim() : ''
+
+    const existing = context.state.quests.find((quest) => quest.title.toLowerCase() === title.toLowerCase())
+    if (existing) {
+      existing.status = status
+      if (notes) existing.notes = notes
+      existing.updatedTurn = context.state.turn + 1
+      return { quest: { ...existing } }
+    }
+
+    const quest = { title, status, ...(notes ? { notes } : {}), updatedTurn: context.state.turn + 1 }
+    context.state.quests.push(quest)
+    return { quest: { ...quest } }
+  },
+}
+
+export const worldFlag: ToolDefinition = {
+  name: 'world.flag',
+  description:
+    'Set a persistent world flag (door opened, guard alerted, ritual started) so later turns remember it. ' +
+    'Pass value null to clear the flag.',
+  parameters: {
+    type: 'object',
+    properties: {
+      key: { type: 'string', description: 'Short stable identifier, e.g. "door_opened"' },
+      value: {
+        type: ['string', 'number', 'boolean', 'null'],
+        description: 'Flag value; null removes the flag',
+      },
+    },
+    required: ['key'],
+  },
+  run(args, context) {
+    const key = asString(args.key, 'key')
+    const value = args.value
+    if (value === null || value === undefined) {
+      delete context.state.flags[key]
+      return { key, cleared: true }
+    }
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+      throw new Error(`Флаг <${key}> должен быть строкой, числом, true/false или null`)
+    }
+    context.state.flags[key] = value as FlagValue
+    return { key, value }
+  },
+}
+
+function formatClock(day: number, minute: number): string {
+  const hours = Math.floor(minute / 60)
+  const minutes = minute % 60
+  return `день ${day}, ${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`
+}
+
+export const advanceTime: ToolDefinition = {
+  name: 'world.advance_time',
+  description:
+    'Advance the in-game clock after a rest, a journey or a long conversation. ' +
+    'Use 0 for a quick glance, 60 for an hour, 480 for a night of sleep.',
+  parameters: {
+    type: 'object',
+    properties: {
+      minutes: { type: 'integer', description: 'Minutes to advance, 0–10080' },
+      reason: { type: 'string', description: 'What took the time' },
+    },
+    required: ['minutes'],
+  },
+  run(args, context) {
+    const minutes = Math.max(0, Math.min(10080, Math.round(asNumber(args.minutes, 'minutes'))))
+    const total = context.state.clock.minute + minutes
+    context.state.clock.day += Math.floor(total / (24 * 60))
+    context.state.clock.minute = total % (24 * 60)
+    return { clock: formatClock(context.state.clock.day, context.state.clock.minute), advanced: minutes }
+  },
+}
+
 export const scenePlan: ToolDefinition = {
   name: 'scene.plan',
   description:
@@ -289,27 +438,25 @@ export const scenePlan: ToolDefinition = {
 }
 
 const BASE_TOOLS: ToolDefinition[] = [
-  diceRoll,
   choicesOffer,
   factsRemember,
   journalAdd,
   worldMove,
 ]
 
+const DICE_TOOLS: ToolDefinition[] = [diceRoll]
 const STAT_TOOLS: ToolDefinition[] = [characterUpdate]
 const INVENTORY_TOOLS: ToolDefinition[] = [inventoryAdd, inventoryRemove, inventoryList]
-
-export interface ToolModules {
-  stats: boolean
-  inventory: boolean
-}
+const WORLD_TOOLS: ToolDefinition[] = [npcUpdate, questLog, worldFlag, advanceTime]
 
 /** Modules are just tool subsets: disabled modules are invisible to the model. */
 export function selectTools(modules: ToolModules): ToolDefinition[] {
   return [
     ...BASE_TOOLS,
+    ...(modules.dice ? DICE_TOOLS : []),
     ...(modules.stats ? STAT_TOOLS : []),
     ...(modules.inventory ? INVENTORY_TOOLS : []),
+    ...(modules.world ? WORLD_TOOLS : []),
   ]
 }
 
@@ -343,6 +490,7 @@ export function executeTool(
   if (!definition) {
     return {
       round,
+      callId: call.id,
       name: call.name,
       arguments: call.arguments,
       ok: false,
@@ -360,6 +508,7 @@ export function executeTool(
   } catch (error) {
     return {
       round,
+      callId: call.id,
       name: call.name,
       arguments: call.arguments,
       ok: false,
@@ -369,10 +518,11 @@ export function executeTool(
 
   try {
     const result = definition.run(args, context)
-    return { round, name: call.name, arguments: call.arguments, ok: true, result }
+    return { round, callId: call.id, name: call.name, arguments: call.arguments, ok: true, result }
   } catch (error) {
     return {
       round,
+      callId: call.id,
       name: call.name,
       arguments: call.arguments,
       ok: false,
@@ -390,7 +540,7 @@ export function toolMessages(invocations: ToolInvocation[], calls: ToolCall[], r
       const payload = invocation.ok ? invocation.result : { error: invocation.error }
       return {
         role: 'tool' as const,
-        toolCallId: call?.id ?? '',
+        toolCallId: invocation.callId ?? call?.id ?? '',
         name: invocation.name,
         content: JSON.stringify(payload),
       }

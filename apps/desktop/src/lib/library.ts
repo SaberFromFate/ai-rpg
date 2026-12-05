@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import type { Choice, GameState } from '@airpg/core'
+import type { Choice, GameState, ToolInvocation, ToolModules } from '@airpg/core'
 
 /** Mirrors the Rust structs in `src-tauri/src/store.rs`. */
 
@@ -45,6 +45,7 @@ export interface CampaignSummary {
   bookTitle: string | null
   premise: string | null
   chapter: number
+  modules: ToolModules
   turns: number
   createdAt: number
   updatedAt: number
@@ -55,6 +56,8 @@ export interface TurnRecord {
   action: string
   narration: string
   choices: Choice[]
+  tools: ToolInvocation[]
+  warnings: string[]
   raw: string | null
   createdAt: number
 }
@@ -78,6 +81,7 @@ export interface NewCampaignInput {
   premise: string | null
   state: GameState
   choices: Choice[]
+  modules: ToolModules
 }
 
 const BOOK_FILTERS = [
@@ -125,8 +129,9 @@ export async function saveCampaign(
   state: GameState,
   choices: Choice[],
   chapter?: number,
+  modules?: ToolModules,
 ): Promise<void> {
-  await invoke('campaign_save', { campaignId, state, choices, chapter })
+  await invoke('campaign_save', { campaignId, state, choices, chapter, modules })
 }
 
 export async function deleteCampaign(campaignId: string): Promise<void> {
@@ -139,8 +144,10 @@ export async function appendTurn(
   narration: string,
   choices: Choice[],
   raw: string | null,
+  tools: ToolInvocation[] = [],
+  warnings: string[] = [],
 ): Promise<TurnRecord> {
-  return invoke<TurnRecord>('turn_append', { campaignId, action, narration, choices, raw })
+  return invoke<TurnRecord>('turn_append', { campaignId, action, narration, choices, raw, tools, warnings })
 }
 
 /**

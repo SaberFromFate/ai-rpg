@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, State};
 
 pub struct Db(pub Mutex<Connection>);
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -60,6 +60,16 @@ fn migrate(connection: &Connection) -> Result<(), String> {
         return Ok(());
     }
 
+    if version < 1 {
+        migrate_v1(connection)?;
+    }
+    if version < 2 {
+        migrate_v2(connection)?;
+    }
+    Ok(())
+}
+
+fn migrate_v1(connection: &Connection) -> Result<(), String> {
     connection
         .execute_batch(
             "BEGIN;
@@ -124,7 +134,43 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Module switches per campaign and the tool transcript of every turn.
+fn migrate_v2(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "BEGIN;
+             ALTER TABLE campaigns ADD COLUMN modules_json TEXT NOT NULL
+               DEFAULT '{\"dice\":true,\"stats\":true,\"inventory\":true,\"world\":true}';
+             ALTER TABLE turns ADD COLUMN tools_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE turns ADD COLUMN warnings_json TEXT NOT NULL DEFAULT '[]';
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /* ----------------------------- models ----------------------------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolModules {
+    pub dice: bool,
+    pub stats: bool,
+    pub inventory: bool,
+    pub world: bool,
+}
+
+impl Default for ToolModules {
+    fn default() -> Self {
+        Self {
+            dice: true,
+            stats: true,
+            inventory: true,
+            world: true,
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -175,6 +221,7 @@ pub struct CampaignSummary {
     pub book_title: Option<String>,
     pub premise: Option<String>,
     pub chapter: i64,
+    pub modules: ToolModules,
     pub turns: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -187,6 +234,8 @@ pub struct TurnRecord {
     pub action: String,
     pub narration: String,
     pub choices: Value,
+    pub tools: Value,
+    pub warnings: Value,
     pub raw: Option<String>,
     pub created_at: i64,
 }
@@ -216,6 +265,8 @@ pub struct NewCampaign {
     pub premise: Option<String>,
     pub state: Value,
     pub choices: Value,
+    #[serde(default)]
+    pub modules: ToolModules,
 }
 
 /* ----------------------------- rows ----------------------------- */
@@ -244,6 +295,11 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
         book_title: row.get("book_title").unwrap_or(None),
         premise: row.get("premise")?,
         chapter: row.get("chapter")?,
+        modules: row
+            .get::<_, String>("modules_json")
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
         turns: row.get("turn_count").unwrap_or(0),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -255,7 +311,7 @@ const BOOK_SELECT: &str = "SELECT b.id, b.title, b.author, b.format, b.chapter_c
    FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id";
 
 const CAMPAIGN_SELECT: &str = "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
-        c.chapter, c.created_at, c.updated_at,
+        c.chapter, c.modules_json, c.created_at, c.updated_at,
         (SELECT COUNT(*) FROM turns t WHERE t.campaign_id = c.id) AS turn_count
    FROM campaigns c LEFT JOIN books b ON b.id = c.book_id";
 
@@ -460,8 +516,8 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
     let timestamp = now_ms();
     connection
         .execute(
-            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, state_json, choices_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?8)",
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, state_json, choices_json, modules_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?9)",
             params![
                 id,
                 input.title.trim(),
@@ -470,6 +526,7 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
                 input.premise,
                 serde_json::to_string(&input.state).unwrap_or_else(|_| "{}".to_string()),
                 serde_json::to_string(&input.choices).unwrap_or_else(|_| "[]".to_string()),
+                serde_json::to_string(&input.modules).unwrap_or_else(|_| "{}".to_string()),
                 timestamp
             ],
         )
@@ -505,20 +562,24 @@ pub fn campaign_detail(db: State<'_, Db>, campaign_id: String) -> Result<Campaig
 
     let mut statement = connection
         .prepare(
-            "SELECT idx, action, narration, choices_json, raw, created_at
+            "SELECT idx, action, narration, choices_json, tools_json, warnings_json, raw, created_at
                FROM turns WHERE campaign_id = ?1 ORDER BY idx",
         )
         .map_err(|error| error.to_string())?;
     let turns = statement
         .query_map(params![campaign_id], |row| {
             let choices: String = row.get(3)?;
+            let tools: String = row.get(4)?;
+            let warnings: String = row.get(5)?;
             Ok(TurnRecord {
                 idx: row.get(0)?,
                 action: row.get(1)?,
                 narration: row.get(2)?,
                 choices: serde_json::from_str(&choices).unwrap_or(Value::Array(vec![])),
-                raw: row.get(4)?,
-                created_at: row.get(5)?,
+                tools: serde_json::from_str(&tools).unwrap_or(Value::Array(vec![])),
+                warnings: serde_json::from_str(&warnings).unwrap_or(Value::Array(vec![])),
+                raw: row.get(6)?,
+                created_at: row.get(7)?,
             })
         })
         .map_err(|error| error.to_string())?
@@ -540,18 +601,24 @@ pub fn campaign_save(
     state: Value,
     choices: Value,
     chapter: Option<i64>,
+    modules: Option<ToolModules>,
 ) -> Result<(), String> {
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let modules_json = modules
+        .as_ref()
+        .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string()));
     connection
         .execute(
             "UPDATE campaigns SET state_json = ?2, choices_json = ?3,
-                chapter = COALESCE(?4, chapter), updated_at = ?5
+                chapter = COALESCE(?4, chapter),
+                modules_json = COALESCE(?5, modules_json), updated_at = ?6
               WHERE id = ?1",
             params![
                 campaign_id,
                 serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string()),
                 serde_json::to_string(&choices).unwrap_or_else(|_| "[]".to_string()),
                 chapter,
+                modules_json,
                 now_ms()
             ],
         )
@@ -575,10 +642,21 @@ pub fn turn_append(
     action: String,
     narration: String,
     choices: Value,
+    tools: Value,
+    warnings: Value,
     raw: Option<String>,
 ) -> Result<TurnRecord, String> {
     let mut connection = db.0.lock().map_err(|_| "База занята".to_string())?;
-    append_turn(&mut connection, &campaign_id, action, narration, choices, raw)
+    append_turn(
+        &mut connection,
+        &campaign_id,
+        action,
+        narration,
+        choices,
+        tools,
+        warnings,
+        raw,
+    )
 }
 
 /// Appends a turn inside a transaction: the index is derived from the current
@@ -589,6 +667,8 @@ fn append_turn(
     action: String,
     narration: String,
     choices: Value,
+    tools: Value,
+    warnings: Value,
     raw: Option<String>,
 ) -> Result<TurnRecord, String> {
     let transaction = connection
@@ -605,12 +685,25 @@ fn append_turn(
     let id = new_id();
     let created_at = now_ms();
     let choices_json = serde_json::to_string(&choices).unwrap_or_else(|_| "[]".to_string());
+    let tools_json = serde_json::to_string(&tools).unwrap_or_else(|_| "[]".to_string());
+    let warnings_json = serde_json::to_string(&warnings).unwrap_or_else(|_| "[]".to_string());
 
     transaction
         .execute(
-            "INSERT INTO turns (id, campaign_id, idx, action, narration, choices_json, raw, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, campaign_id, idx, action, narration, choices_json, raw, created_at],
+            "INSERT INTO turns (id, campaign_id, idx, action, narration, choices_json, tools_json, warnings_json, raw, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                campaign_id,
+                idx,
+                action,
+                narration,
+                choices_json,
+                tools_json,
+                warnings_json,
+                raw,
+                created_at
+            ],
         )
         .map_err(|error| error.to_string())?;
     transaction
@@ -626,6 +719,8 @@ fn append_turn(
         action,
         narration,
         choices,
+        tools,
+        warnings,
         raw,
         created_at,
     })
@@ -675,6 +770,8 @@ mod tests {
             "Действие".to_string(),
             "Проза".to_string(),
             serde_json::json!([{"text": "Дальше"}]),
+            serde_json::json!([{"name": "dice.roll", "ok": true}]),
+            serde_json::json!(["В прозе указано здоровье"]),
             None,
         )
         .unwrap();
@@ -683,6 +780,8 @@ mod tests {
             &campaign,
             "Ещё".to_string(),
             "Ещё проза".to_string(),
+            serde_json::json!([]),
+            serde_json::json!([]),
             serde_json::json!([]),
             Some("raw".to_string()),
         )

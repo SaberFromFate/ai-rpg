@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Button, Icon, Panel, StatBar, type Translate } from '@airpg/ui'
-import type { Choice, GameState } from '@airpg/core'
+import { Button, Icon, Panel, StatBar, type MessageKey, type Translate } from '@airpg/ui'
+import {
+  DEFAULT_MODULES,
+  normalizeModules,
+  normalizeState,
+  type Choice,
+  type GameState,
+  type NpcState,
+  type QuestState,
+  type ToolInvocation,
+  type ToolModules,
+} from '@airpg/core'
 import {
   appendTurn,
   bookChapter,
@@ -23,13 +33,152 @@ interface GameScreenProps {
 interface Pending {
   action: string
   text: string
+  tools: ToolInvocation[]
 }
 
 const PROVIDER_KEY = 'airpg.game.provider'
 
+const MODULE_TOGGLES: Array<{ key: keyof ToolModules; label: MessageKey; hint: MessageKey }> = [
+  { key: 'dice', label: 'module.dice', hint: 'module.diceHint' },
+  { key: 'stats', label: 'module.stats', hint: 'module.statsHint' },
+  { key: 'inventory', label: 'module.inventory', hint: 'module.inventoryHint' },
+  { key: 'world', label: 'module.world', hint: 'module.worldHint' },
+]
+
+const TOOL_LABELS: Record<string, MessageKey> = {
+  'dice.roll': 'tool.dice',
+  'character.update': 'tool.character',
+  'inventory.add': 'tool.inventoryAdd',
+  'inventory.remove': 'tool.inventoryRemove',
+  'inventory.list': 'tool.inventoryList',
+  'facts.remember': 'tool.fact',
+  'journal.add': 'tool.journal',
+  'world.move': 'tool.move',
+  'world.flag': 'tool.flag',
+  'world.advance_time': 'tool.time',
+  'npc.update': 'tool.npc',
+  'quest.log': 'tool.quest',
+  'choices.offer': 'tool.choices',
+}
+
+function parseArgs(invocation: ToolInvocation): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(invocation.arguments)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function toolDetail(invocation: ToolInvocation, t: Translate): string {
+  const args = parseArgs(invocation)
+  const result = (invocation.result ?? {}) as Record<string, unknown>
+
+  if (invocation.name === 'dice.roll') {
+    if (typeof result.total !== 'number') return String(args.stat ?? '')
+    return t('tool.diceResult', {
+      stat: String(result.stat ?? args.stat ?? ''),
+      total: result.total,
+      dc: String(result.dc ?? args.dc ?? ''),
+      outcome: result.success ? t('tool.success') : t('tool.failure'),
+    })
+  }
+  if (invocation.name === 'character.update') {
+    const delta = typeof args.hpDelta === 'number' ? args.hpDelta : null
+    return delta === null ? t('tool.characterStat') : t('tool.hpDelta', { delta: delta > 0 ? `+${delta}` : String(delta) })
+  }
+  if (invocation.name === 'inventory.add' || invocation.name === 'inventory.remove') {
+    const quantity = typeof args.quantity === 'number' ? args.quantity : 1
+    return `${String(args.name ?? '')}${quantity > 1 ? ` ×${quantity}` : ''}`
+  }
+  if (invocation.name === 'npc.update') return String(args.name ?? '')
+  if (invocation.name === 'quest.log') return String(args.title ?? '')
+  if (invocation.name === 'world.move') return String(args.location ?? '')
+  if (invocation.name === 'world.flag') return String(args.key ?? '')
+  if (invocation.name === 'world.advance_time') {
+    return t('tool.minutes', { count: Math.round(Number(args.minutes) || 0) })
+  }
+  if (invocation.name === 'facts.remember' || invocation.name === 'journal.add') return String(args.text ?? '').slice(0, 60)
+  return ''
+}
+
+function ToolChips({ tools, t }: { tools: ToolInvocation[]; t: Translate }) {
+  if (tools.length === 0) return null
+  return (
+    <ul className="tool-chips">
+      {tools.map((invocation, index) => {
+        const label = TOOL_LABELS[invocation.name] ? t(TOOL_LABELS[invocation.name]) : invocation.name
+        const detail = toolDetail(invocation, t)
+        return (
+          <li
+            key={`${invocation.name}-${index}`}
+            className={`tool-chip ${invocation.ok ? 'is-ok' : 'is-error'}`}
+            title={invocation.ok ? invocation.arguments : invocation.error ?? invocation.arguments}
+          >
+            <span className="tool-chip__dot" aria-hidden="true" />
+            <span className="tool-chip__name">{label}</span>
+            {detail ? <span className="tool-chip__detail">{detail}</span> : null}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+function formatClock(day: number, minute: number): string {
+  return `${day}·${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
+}
+
+function attitudeLabel(attitude: number, t: Translate): { text: string; tone: string } {
+  if (attitude >= 2) return { text: t('world.attitude.ally'), tone: 'is-good' }
+  if (attitude === 1) return { text: t('world.attitude.friendly'), tone: 'is-good' }
+  if (attitude <= -2) return { text: t('world.attitude.hostile'), tone: 'is-bad' }
+  if (attitude === -1) return { text: t('world.attitude.wary'), tone: 'is-bad' }
+  return { text: t('world.attitude.neutral'), tone: '' }
+}
+
+function NpcList({ npcs, t }: { npcs: NpcState[]; t: Translate }) {
+  return (
+    <ul className="world-list">
+      {npcs.map((npc, index) => {
+        const attitude = attitudeLabel(npc.attitude, t)
+        return (
+          <li key={`${npc.name}-${index}`} className="world-list__item">
+            <div className="world-list__head">
+              <strong>{npc.name}</strong>
+              <span className={`world-badge ${attitude.tone}`}>{attitude.text}</span>
+            </div>
+            {npc.role ? <span className="world-list__role">{npc.role}</span> : null}
+            {npc.notes ? <p className="world-list__note">{npc.notes}</p> : null}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+function QuestList({ quests }: { quests: QuestState[] }) {
+  const marks: Record<QuestState['status'], string> = { active: '!', done: '✓', failed: '✗' }
+  return (
+    <ul className="world-list">
+      {quests.map((quest, index) => (
+        <li key={`${quest.title}-${index}`} className={`world-list__item quest quest--${quest.status}`}>
+          <div className="world-list__head">
+            <strong>
+              <span className="quest__mark">{marks[quest.status]}</span> {quest.title}
+            </strong>
+          </div>
+          {quest.notes ? <p className="world-list__note">{quest.notes}</p> : null}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: GameScreenProps) {
   const [detail, setDetail] = useState<CampaignDetail | null>(null)
   const [state, setState] = useState<GameState | null>(null)
+  const [modules, setModules] = useState<ToolModules>({ ...DEFAULT_MODULES })
   const [choices, setChoices] = useState<Choice[]>([])
   const [turns, setTurns] = useState<TurnRecord[]>([])
   const [providers, setProviders] = useState<ProviderSettings[]>([])
@@ -46,7 +195,8 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
       .then((value) => {
         if (cancelled) return
         setDetail(value)
-        setState(value.state)
+        setState(normalizeState(value.state))
+        setModules(normalizeModules(value.campaign.modules))
         setChoices(value.choices)
         setTurns(value.turns)
       })
@@ -93,14 +243,15 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
     const node = feedRef.current
     if (!node) return
     node.scrollTo({ top: node.scrollHeight, behavior: pending ? 'auto' : 'smooth' })
-  }, [turns.length, pending?.text, pending])
+  }, [turns.length, pending?.text, pending?.tools.length, pending])
 
   const persist = useCallback(
-    async (nextState: GameState, nextChoices: Choice[]) => {
+    async (nextState: GameState, nextChoices: Choice[], nextModules?: ToolModules) => {
       setState(nextState)
       setChoices(nextChoices)
+      if (nextModules) setModules(nextModules)
       try {
-        await saveCampaign(campaignId, nextState, nextChoices)
+        await saveCampaign(campaignId, nextState, nextChoices, undefined, nextModules)
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
       }
@@ -120,7 +271,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
 
       setError(null)
       setDraft('')
-      setPending({ action, text: '' })
+      setPending({ action, text: '', tools: [] })
       try {
         const context =
           detail?.campaign.mode === 'book'
@@ -134,14 +285,26 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
           action,
           context: context || undefined,
           locale,
+          modules,
           onDelta: (text) => setPending((current) => (current ? { ...current, text: current.text + text } : current)),
+          onTool: (invocation) =>
+            setPending((current) =>
+              current ? { ...current, tools: [...current.tools, invocation] } : current,
+            ),
+          onStreamReset: () => setPending((current) => (current ? { ...current, text: '' } : current)),
         })
 
-        const record = await appendTurn(campaignId, action, result.narration, result.choices, result.raw)
+        const record = await appendTurn(
+          campaignId,
+          action,
+          result.narration,
+          result.choices,
+          result.raw,
+          result.invocations,
+          result.warnings,
+        )
         setTurns((previous) => [...previous, record])
-
-        const nextState: GameState = { ...state, turn: state.turn + 1 }
-        await persist(nextState, result.choices)
+        await persist(result.state, result.choices)
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
         setDraft(action)
@@ -149,7 +312,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
         setPending(null)
       }
     },
-    [campaignId, chapterText, detail, locale, pending, persist, provider, state, t, turns],
+    [campaignId, chapterText, detail, locale, modules, pending, persist, provider, state, t, turns],
   )
 
   const changeChapter = useCallback(
@@ -159,12 +322,26 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
       setDetail({ ...detail, campaign: { ...detail.campaign, chapter: next } })
       loadChapter(next)
       try {
-        await saveCampaign(campaignId, state, choices, next)
+        await saveCampaign(campaignId, state, choices, next, modules)
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
       }
     },
-    [campaignId, choices, detail, loadChapter, state],
+    [campaignId, choices, detail, loadChapter, modules, state],
+  )
+
+  const toggleModule = useCallback(
+    async (key: keyof ToolModules) => {
+      if (!state || pending) return
+      const next = { ...modules, [key]: !modules[key] }
+      setModules(next)
+      try {
+        await saveCampaign(campaignId, state, choices, undefined, next)
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason))
+      }
+    },
+    [campaignId, choices, modules, pending, state],
   )
 
   if (error && !detail) {
@@ -185,6 +362,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
 
   const character = state.character
   const lastChoices = pending ? [] : choices
+  const activeQuests = state.quests.filter((quest) => quest.status === 'active')
 
   return (
     <div className="game">
@@ -228,10 +406,39 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
               <li key={turn.idx} className="chapter">
                 <span className="chapter__index">{String(turn.idx + 1).padStart(2, '0')}</span>
                 <span className="chapter__title">{turn.action}</span>
+                {turn.tools.length > 0 ? (
+                  <span className="chapter__tools" title={turn.tools.map((tool) => tool.name).join(', ')}>
+                    {turn.tools.length}
+                  </span>
+                ) : null}
               </li>
             ))}
           </ol>
         )}
+
+        <div className="game__modules">
+          <h2 className="game__chaptersTitle">{t('game.modules')}</h2>
+          <p className="hint">{t('game.modulesHint')}</p>
+          <div className="module-grid module-grid--compact">
+            {MODULE_TOGGLES.map(({ key, label, hint }) => {
+              const active = modules[key]
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={`module-toggle ${active ? 'is-active' : ''}`}
+                  aria-pressed={active}
+                  title={t(hint)}
+                  onClick={() => void toggleModule(key)}
+                  disabled={pending !== null}
+                >
+                  <span className="module-toggle__dot" aria-hidden="true" />
+                  <strong>{t(label)}</strong>
+                </button>
+              )
+            })}
+          </div>
+        </div>
       </aside>
 
       <section className="game__stage">
@@ -247,6 +454,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
                   <span className="turn__who">{t('game.playerAction')}</span>
                   {turn.action}
                 </p>
+                <ToolChips tools={turn.tools} t={t} />
                 {turn.narration
                   .split(/\n{2,}/)
                   .filter((paragraph) => paragraph.trim())
@@ -255,6 +463,13 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
                       {paragraph}
                     </p>
                   ))}
+                {turn.warnings.length > 0 ? (
+                  <ul className="turn__warnings">
+                    {turn.warnings.map((warning, index) => (
+                      <li key={index}>{warning}</li>
+                    ))}
+                  </ul>
+                ) : null}
               </div>
             ))}
 
@@ -264,6 +479,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
                   <span className="turn__who">{t('game.playerAction')}</span>
                   {pending.action}
                 </p>
+                <ToolChips tools={pending.tools} t={t} />
                 {pending.text ? (
                   pending.text
                     .split(/\n{2,}/)
@@ -373,6 +589,10 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
               </div>
             ))}
           </dl>
+          <p className="world-line">
+            <span>{state.location}</span>
+            <span>{formatClock(state.clock.day, state.clock.minute)}</span>
+          </p>
         </Panel>
 
         <Panel title={t('sidebar.inventory')}>
@@ -388,6 +608,18 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
             </ul>
           )}
         </Panel>
+
+        {state.npcs.length > 0 ? (
+          <Panel title={t('sidebar.npcs')}>
+            <NpcList npcs={state.npcs.slice(-8)} t={t} />
+          </Panel>
+        ) : null}
+
+        {state.quests.length > 0 ? (
+          <Panel title={t('sidebar.quests')}>
+            <QuestList quests={[...activeQuests, ...state.quests.filter((quest) => quest.status !== 'active')]} />
+          </Panel>
+        ) : null}
 
         <Panel title={t('sidebar.journal')}>
           {state.facts.length === 0 && state.journal.length === 0 ? (
@@ -407,6 +639,18 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
             </ol>
           )}
         </Panel>
+
+        {Object.keys(state.flags).length > 0 ? (
+          <Panel title={t('sidebar.flags')}>
+            <ul className="chips">
+              {Object.entries(state.flags).map(([key, value]) => (
+                <li key={key} className="chip" title={key}>
+                  {key}: {String(value)}
+                </li>
+              ))}
+            </ul>
+          </Panel>
+        ) : null}
       </aside>
     </div>
   )

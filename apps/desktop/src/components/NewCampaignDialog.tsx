@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { Translate } from '@airpg/ui'
+import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
-import { createInitialState, type Choice, type GameState } from '@airpg/core'
+import { createInitialState, DEFAULT_MODULES, type Choice, type GameState, type ToolModules } from '@airpg/core'
 import { createCampaign, type BookSummary, type CampaignMode, type CampaignSummary } from '../lib/library'
 
 interface NewCampaignDialogProps {
@@ -12,6 +12,13 @@ interface NewCampaignDialogProps {
   onClose: () => void
   onCreated: (campaign: CampaignSummary) => void
 }
+
+const MODULE_TOGGLES: Array<{ key: keyof ToolModules; label: MessageKey; hint: MessageKey }> = [
+  { key: 'dice', label: 'module.dice', hint: 'module.diceHint' },
+  { key: 'stats', label: 'module.stats', hint: 'module.statsHint' },
+  { key: 'inventory', label: 'module.inventory', hint: 'module.inventoryHint' },
+  { key: 'world', label: 'module.world', hint: 'module.worldHint' },
+]
 
 const STARTING_CHOICES: Record<'ru' | 'en', string[]> = {
   ru: ['Осмотреться', 'Пойти вперёд', 'Заговорить с кем-нибудь'],
@@ -25,6 +32,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [bookId, setBookId] = useState<string | null>(firstBook)
   const [premise, setPremise] = useState('')
   const [name, setName] = useState('')
+  const [modules, setModules] = useState<ToolModules>({ ...DEFAULT_MODULES })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -67,6 +75,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
         premise: premise.trim() || null,
         state,
         choices,
+        modules,
       })
       onCreated(campaign)
     } catch (reason) {
@@ -171,6 +180,31 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
               placeholder={t('campaign.field.premisePlaceholder')}
               onChange={(event) => setPremise(event.target.value)}
             />
+          </div>
+
+          <div className="field">
+            <span className="field__label">{t('campaign.field.modules')}</span>
+            <p className="field__hint">{t('campaign.field.modulesHint')}</p>
+            <div className="module-grid">
+              {MODULE_TOGGLES.map(({ key, label, hint }) => {
+                const active = modules[key]
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`module-toggle ${active ? 'is-active' : ''}`}
+                    aria-pressed={active}
+                    onClick={() => setModules((previous) => ({ ...previous, [key]: !previous[key] }))}
+                  >
+                    <span className="module-toggle__dot" aria-hidden="true" />
+                    <span>
+                      <strong>{t(label)}</strong>
+                      <small>{t(hint)}</small>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
           </div>
 
           {error ? <p className="form-error">{error}</p> : null}

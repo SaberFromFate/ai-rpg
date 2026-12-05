@@ -8,6 +8,12 @@ export interface PromptOptions {
   maxWords?: number
 }
 
+function clockText(day: number, minute: number): string {
+  return `день ${day}, ${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
+}
+
+const QUEST_MARK: Record<string, string> = { active: '!', done: '✓', failed: '✗' }
+
 /** Compact, human-readable snapshot injected into the system prompt. */
 export function stateSummary(state: GameState): string {
   const character = state.character
@@ -21,16 +27,38 @@ export function stateSummary(state: GameState): string {
     .slice(-8)
     .map((fact) => `— [${fact.kind}] ${fact.text}`)
     .join('\n')
+  const npcs = state.npcs
+    .slice(-8)
+    .map((npc) => {
+      const details = [npc.role, npc.attitude !== 0 ? `отношение ${npc.attitude > 0 ? '+' : ''}${npc.attitude}` : '']
+        .filter(Boolean)
+        .join(', ')
+      return `— ${npc.name}${details ? ` (${details})` : ''}${npc.notes ? `: ${npc.notes}` : ''}`
+    })
+    .join('\n')
+  const quests = state.quests
+    .slice(-8)
+    .map((quest) => `— ${QUEST_MARK[quest.status] ?? '!'} ${quest.title}${quest.notes ? `: ${quest.notes}` : ''}`)
+    .join('\n')
+  const flags = Object.entries(state.flags)
+    .map(([key, value]) => `${key}=${String(value)}`)
+    .join(', ')
 
   return [
     `Ход: ${state.turn}`,
     `Место: ${state.location}`,
+    `Время: ${clockText(state.clock.day, state.clock.minute)}`,
     `Персонаж: ${character.name}, уровень ${character.level}`,
     `Здоровье: ${character.hp}/${character.maxHp}`,
     `Характеристики: ${stats}`,
     `Инвентарь: ${inventory}`,
+    npcs ? `Знакомые:\n${npcs}` : '',
+    quests ? `Задания (! в работе, ✓ выполнено, ✗ провалено):\n${quests}` : '',
+    flags ? `Флаги мира: ${flags}` : '',
     facts ? `Известные факты:\n${facts}` : 'Известных фактов пока нет.',
-  ].join('\n')
+  ]
+    .filter((line) => line !== '')
+    .join('\n')
 }
 
 export function buildSystemPrompt(
@@ -41,7 +69,32 @@ export function buildSystemPrompt(
   const language = options.language ?? 'русском'
   const maxWords = options.maxWords ?? 180
   const style = options.style ?? 'мрачное тёмное фэнтези, плотная проза, без пафоса'
+  const names = new Set(tools.map((tool) => tool.name))
   const toolNames = tools.map((tool) => tool.name).join(', ')
+
+  const rules = [
+    names.has('dice.roll')
+      ? '- ПРОВЕРКА ОБЯЗАТЕЛЬНА. Если исход действия не гарантирован — драка, лазание, прыжок, скрытность, взлом, убеждение, выживание, — сначала вызови dice.roll и только потом опиши уже полученный результат. Не описывай успех или провал до броска.'
+      : '- Ты не описываешь броски и числа: проверки в этой истории не используются.',
+    ...(names.has('inventory.add')
+      ? ['- Ты не создаёшь и не теряешь предметы в прозе: получение — inventory.add, потеря — inventory.remove.']
+      : []),
+    ...(names.has('character.update')
+      ? ['- Урон и лечение применяй только через character.update. Никогда не пиши числа здоровья, «−3 hp», «10/18» в тексте.']
+      : []),
+    ...(names.has('npc.update') ? ['- Встреченных персонажей и их отношение к игроку сохраняй через npc.update.'] : []),
+    ...(names.has('quest.log') ? ['- Цели, обещания и тайны веди через quest.log; выполненные задания закрывай статусом done или failed.'] : []),
+    ...(names.has('world.flag') ? ['- Необратимые изменения мира (дверь открыта, стража поднята, ритуал начат) отмечай через world.flag.'] : []),
+    ...(names.has('world.advance_time') ? ['- Если сцена занимает заметное время (сон, дорога, ожидание), вызывай world.advance_time.'] : []),
+    '- Каждый ход ОБЯЗАН закончиться вызовом choices.offer с 3–4 конкретными вариантами действий. Ход без choices.offer считается ошибкой.',
+    '- Важные имена, обещания и открытия сохраняй через facts.remember.',
+    `Доступные инструменты: ${toolNames}.`,
+    'Порядок работы: риск? → dice.roll (СЛ 10 легко, 15 трудно, 20 почти невозможно) → другие изменения → проза → choices.offer.',
+    'Пиши прозу один раз — в последнем сообщении вместе с choices.offer. В сообщениях с бросками и изменениями прозы быть не должно.',
+    'Не выводи вызовы инструментов, JSON и служебные пометки в тексте сцены — интерфейс покажет их отдельно.',
+    'Не перечисляй варианты действий в прозе: их передаёт choices.offer.',
+    'Если инструмент вернул ошибку — не повторяй его вслепую, а измени описание или аргументы.',
+  ]
 
   return [
     'Ты — ведущий повествовательной ролевой игры. Ты пишешь одну сцену за ход.',
@@ -50,16 +103,7 @@ export function buildSystemPrompt(
     `Объём: ${maxWords} слов или меньше.`,
     '',
     'ПРАВИЛА МИРА:',
-    '- Ты не придумываешь результаты проверок. Перед описанием рискованного действия вызови dice.roll и опиши уже полученный результат.',
-    '- Ты не создаёшь и не теряешь предметы в прозе: получение — inventory.add, потеря — inventory.remove.',
-    '- Урон и лечение применяй только через character.update. Никогда не пиши числа здоровья, «−3 hp», «10/18» в тексте.',
-    '- Каждый ход ОБЯЗАН закончиться вызовом choices.offer с 3–4 конкретными вариантами действий. Ход без choices.offer считается ошибкой.',
-    '- Важные имена, обещания и открытия сохраняй через facts.remember.',
-    `Доступные инструменты: ${toolNames}.`,
-    'Порядок работы: проверки и изменения (dice.roll, character.update, inventory.*) → проза → choices.offer.',
-    'Не выводи вызовы инструментов, JSON и служебные пометки в тексте сцены — интерфейс покажет их отдельно.',
-    'Не перечисляй варианты действий в прозе: их передаёт choices.offer.',
-    'Если инструмент вернул ошибку — не повторяй его вслепую, а измени описание или аргументы.',
+    ...rules,
     '',
     'ПРИМЕР ХОДА:',
     'Игрок: «Перепрыгиваю расщелину».',

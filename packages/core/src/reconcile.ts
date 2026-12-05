@@ -1,7 +1,7 @@
 import type { ChatClient, ChatMessage, ToolContext, ToolInvocation } from './chat'
 import { executeTool, selectTools, toolSpecs } from './tools'
 import { stateSummary } from './prompt'
-import type { GameState } from './types'
+import { DEFAULT_MODULES, type GameState } from './types'
 
 const RECONCILE_PROMPT = [
   'Ты — аудитор состояния игры. На входе текст только что отыгранной сцены и состояние после неё.',
@@ -38,7 +38,7 @@ export async function reconcileState(options: ReconcileOptions): Promise<ToolInv
   const narration = options.narration.trim()
   if (!narration) return []
 
-  const tools = selectTools({ stats: true, inventory: true }).filter((tool) => REPAIR_TOOLS.has(tool.name))
+  const tools = selectTools(DEFAULT_MODULES).filter((tool) => REPAIR_TOOLS.has(tool.name))
   const messages: ChatMessage[] = [
     { role: 'system', content: RECONCILE_PROMPT },
     {
@@ -52,6 +52,7 @@ export async function reconcileState(options: ReconcileOptions): Promise<ToolInv
     tools: toolSpecs(tools),
     temperature: 0,
     maxTokens: 320,
+    stream: false,
   })
 
   if (response.toolCalls.length === 0) return []

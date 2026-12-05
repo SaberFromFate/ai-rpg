@@ -8,4 +8,4 @@ export * from './sanitize'
 export * from './narration'
 
 /** Current development stage of the application. */
-export const APP_STAGE = 3
+export const APP_STAGE = 4

@@ -11,10 +11,58 @@ import { buildMessages, buildSystemPrompt } from './prompt'
 import { reconcileState } from './reconcile'
 import { sanitizeNarration } from './sanitize'
 import { executeTool, selectTools, toolMessages, toolSpecs } from './tools'
-import { cloneState } from './types'
+import { cloneState, DEFAULT_MODULES } from './types'
 
 const DEFAULT_MAX_ROUNDS = 6
 const DEFAULT_MAX_TOOL_CALLS = 12
+
+function normalizeParagraph(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+function words(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .split(/\s+/)
+      .filter((word) => word.length >= 4),
+  )
+}
+
+/** Word-set Jaccard similarity: rewrites of one scene score high, continuations low. */
+function similarity(a: string, b: string): number {
+  const left = words(a)
+  const right = words(b)
+  if (left.size === 0 || right.size === 0) return 0
+  let shared = 0
+  for (const word of left) if (right.has(word)) shared += 1
+  return shared / (left.size + right.size - shared)
+}
+
+/**
+ * Tool rounds often end with the model re-writing the scene it just wrote —
+ * Qwen4 can produce three near-identical drafts while calling
+ * dice.roll → character.update → choices.offer. A near-duplicate replaces the
+ * previous text; genuinely new paragraphs are appended; short meta lines are
+ * ignored.
+ */
+function mergeNarration(previous: string, incoming: string): string {
+  const before = previous.trim()
+  const after = incoming.trim()
+  if (!before) return after
+  if (!after) return before
+  if (after.startsWith(before)) return after
+  if (before.startsWith(after)) return before
+  if (similarity(before, after) >= 0.35) return after
+
+  const paragraphs = before.split(/\n{2,}/)
+  const seen = new Set(paragraphs.map(normalizeParagraph))
+  const additions = after
+    .split(/\n{2,}/)
+    .filter((paragraph) => paragraph.trim() && !seen.has(normalizeParagraph(paragraph)))
+  return additions.length > 0 ? `${before}\n\n${additions.join('\n\n')}` : before
+}
 
 const NUDGE_MESSAGE =
   'Ты закончил описание сцены, но не предложил игроку действия. ' +
@@ -31,7 +79,7 @@ const NUDGE_MESSAGE =
  * The state passed in is never mutated; the result carries a new one.
  */
 export async function runTurn(options: TurnOptions): Promise<TurnResult> {
-  const tools: ToolDefinition[] = options.tools ?? selectTools({ stats: true, inventory: true })
+  const tools: ToolDefinition[] = options.tools ?? selectTools(DEFAULT_MODULES)
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
   const maxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS
   const rng = options.rng ?? (() => Math.random())
@@ -41,10 +89,17 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   const context: ToolContext = { state, rng, choices: [] }
 
   const messages: ChatMessage[] = buildMessages(
-    buildSystemPrompt(state, tools),
+    buildSystemPrompt(state, tools, {
+      language: options.language === 'en' ? 'английском' : 'русском',
+    }),
     options.history,
     options.playerAction,
   )
+  const canon = options.context?.trim()
+  if (canon) {
+    // The book excerpt / premise is canon, but it is not part of the transcript.
+    messages.splice(1, 0, { role: 'system', content: `ИСТОЧНИК / КОНТЕКСТ СЦЕНЫ:\n\n${canon}` })
+  }
   const newMessages: ChatMessage[] = [{ role: 'user', content: options.playerAction }]
   const invocations: ToolInvocation[] = []
 
@@ -54,7 +109,8 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
 
   const applyResponse = (round: number, response: ChatResponse): 'choices' | 'tool-limit' | null => {
     if (response.text) {
-      narration = narration ? `${narration}\n\n${response.text}` : response.text
+      const clean = sanitizeNarration(response.text)
+      if (clean) narration = mergeNarration(narration, clean)
     }
 
     const assistant: ChatMessage = {
@@ -71,7 +127,9 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
         hitLimit = true
         break
       }
-      invocations.push(executeTool(tools, call, context, round))
+      const invocation = executeTool(tools, call, context, round)
+      invocations.push(invocation)
+      options.onTool?.(invocation)
     }
 
     const roundMessages = toolMessages(invocations, response.toolCalls, round)
@@ -118,6 +176,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
         tools: toolSpecs(offerTools),
         temperature: 0.2,
         maxTokens: 320,
+        stream: false,
       }
 
       let response: ChatResponse

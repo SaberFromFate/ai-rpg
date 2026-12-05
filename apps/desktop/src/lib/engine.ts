@@ -1,9 +1,15 @@
 import {
+  normalizeModules,
+  normalizeState,
   runNarration,
+  runTurn,
+  selectTools,
   type ChatClient,
   type ChatMessage,
   type Choice,
   type GameState,
+  type ToolInvocation,
+  type ToolModules,
 } from '@airpg/core'
 import { chat, loadSecret, onChatDelta } from './tauri'
 import { loadProviders, type ProviderSettings } from './providers'
@@ -35,7 +41,8 @@ function createClient(
     async chat(request) {
       const id = requestId()
       let stop: (() => void) | undefined
-      if (onDelta) {
+      // Internal calls (state audit, choices nudge) must not leak into the prose feed.
+      if (onDelta && request.stream !== false) {
         stop = await onChatDelta((incoming, text) => {
           if (incoming === id) onDelta(text)
         })
@@ -77,14 +84,27 @@ export interface SceneRequest {
   action: string
   context?: string
   locale: 'ru' | 'en'
+  /** Tool modules enabled for this campaign. */
+  modules?: ToolModules
+  /** `false` forces the narration-only protocol (no tools). */
+  tools?: boolean
   onDelta?: (text: string) => void
+  onTool?: (invocation: ToolInvocation) => void
+  /** Called when a failed tool attempt has to be retried as plain narration. */
+  onStreamReset?: () => void
 }
+
+export type SceneProtocol = 'tools' | 'narration' | 'fallback'
 
 export interface SceneResult {
   narration: string
   choices: Choice[]
   raw: string
-  protocol: 'block' | 'fallback'
+  protocol: SceneProtocol
+  state: GameState
+  invocations: ToolInvocation[]
+  warnings: string[]
+  endedBy?: string
 }
 
 const FALLBACK: Record<'ru' | 'en', string[]> = {
@@ -103,13 +123,55 @@ function history(turns: Array<{ action: string; narration: string }>): ChatMessa
   return messages
 }
 
+function narrationFallbackChoices(locale: 'ru' | 'en'): Choice[] {
+  return FALLBACK[locale].map((text) => ({ text }))
+}
+
 export async function runScene(request: SceneRequest): Promise<SceneResult> {
   const apiKey = await loadSecret(request.provider.id)
   const client = createClient(request.provider, apiKey, request.onDelta)
-  const result = await runNarration({
+  const state = normalizeState(request.state)
+  const turns = history(request.turns)
+
+  if (request.tools !== false) {
+    try {
+      const result = await runTurn({
+        client,
+        state,
+        history: turns,
+        playerAction: request.action,
+        context: request.context,
+        language: request.locale,
+        tools: selectTools(normalizeModules(request.modules)),
+        temperature: request.provider.temperature,
+        maxTokens: request.provider.maxTokens,
+        onTool: request.onTool,
+      })
+
+      if (result.narration.trim()) {
+        return {
+          narration: result.narration,
+          choices: result.choices.length > 0 ? result.choices : narrationFallbackChoices(request.locale),
+          raw: result.narration,
+          protocol: result.choices.length > 0 ? 'tools' : 'fallback',
+          state: result.state,
+          invocations: result.invocations,
+          warnings: result.warnings,
+          endedBy: result.endedBy,
+        }
+      }
+    } catch (error) {
+      // Tool calling is an extension: a provider that rejects tools (400) or a
+      // model that cannot call them must still be playable.
+      console.warn('Tool turn failed, falling back to narration:', error)
+    }
+    request.onStreamReset?.()
+  }
+
+  const narration = await runNarration({
     client,
-    state: request.state,
-    history: history(request.turns),
+    state,
+    history: turns,
     playerAction: request.action,
     context: request.context,
     language: request.locale,
@@ -117,5 +179,13 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
     temperature: request.provider.temperature,
     maxTokens: request.provider.maxTokens,
   })
-  return result
+  return {
+    narration: narration.narration,
+    choices: narration.choices.length > 0 ? narration.choices : narrationFallbackChoices(request.locale),
+    raw: narration.raw,
+    protocol: 'narration',
+    state: { ...state, turn: state.turn + 1 },
+    invocations: [],
+    warnings: [],
+  }
 }
