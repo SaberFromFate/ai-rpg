@@ -119,6 +119,11 @@ jobs:
           CI: 'true'
         run: npm run tauri --workspace @airpg/desktop -- android init --ci
 
+      # Local OpenAI-compatible servers are usually plain HTTP; Android blocks
+      # cleartext traffic unless the manifest opts in.
+      - name: Allow HTTP providers
+        run: sed -i '0,/<application/s//<application android:usesCleartextTraffic="true"/' apps/desktop/src-tauri/gen/android/app/src/main/AndroidManifest.xml
+
       - name: Build APK
         run: npm run tauri --workspace @airpg/desktop -- android build --debug --target aarch64
 
