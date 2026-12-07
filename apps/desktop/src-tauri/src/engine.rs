@@ -760,15 +760,31 @@ fn port_free(port: u16) -> bool {
 }
 
 #[tauri::command]
-pub fn engine_start(
+pub async fn engine_start(
     app: AppHandle,
-    state: State<'_, EngineState>,
     engine: String,
     model_path: String,
     port: u16,
     context: u32,
     gpu_layers: u32,
 ) -> Result<String, String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        start_server(&handle, engine, model_path, port, context, gpu_layers)
+    })
+    .await
+    .map_err(|error| format!("Запуск сервера: {error}"))?
+}
+
+fn start_server(
+    app: &AppHandle,
+    engine: String,
+    model_path: String,
+    port: u16,
+    context: u32,
+    gpu_layers: u32,
+) -> Result<String, String> {
+    let state = app.state::<EngineState>();
     let mut guard = state.0.lock().map_err(|_| "Движок занят".to_string())?;
     if let Some(mut running) = guard.take() {
         let _ = running.child.kill();
@@ -776,13 +792,13 @@ pub fn engine_start(
     if !port_free(port) {
         return Err(format!("Порт {port} занят"));
     }
-    let server = engine_server(&app, &engine)
+    let server = engine_server(app, &engine)
         .ok_or_else(|| "Движок не установлен".to_string())?;
     if !Path::new(&model_path).exists() {
         return Err("Файл модели не найден".to_string());
     }
 
-    let log_path = app_dir(&app)?.join("llama-server.log");
+    let log_path = app_dir(app)?.join("llama-server.log");
     let log = File::create(&log_path).map_err(|error| error.to_string())?;
     let log_err = log.try_clone().map_err(|error| error.to_string())?;
 
