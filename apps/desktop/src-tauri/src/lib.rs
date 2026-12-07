@@ -55,6 +55,8 @@ pub fn run() {
                 app.set_menu(main_menu)?;
             }
 
+            // Native menus only exist on desktop; Android has no menu bar.
+            #[cfg(desktop)]
             app.on_menu_event(|app, event| {
                 let id = event.id().0.clone();
 
