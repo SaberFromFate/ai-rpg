@@ -130,8 +130,8 @@ jobs:
           from pathlib import Path
           path = Path('apps/desktop/src-tauri/gen/android/app/build.gradle.kts')
           text = path.read_text()
-          if 'FileInputStream' not in text:
-              text = 'import java.io.FileInputStream\nimport java.util.Properties\n\n' + text
+          if 'import java.io.FileInputStream' not in text:
+              text = 'import java.io.FileInputStream\n\n' + text
           signing = '''    signingConfigs {
                   create("release") {
                       val keystorePropertiesFile = rootProject.file("keystore.properties")
