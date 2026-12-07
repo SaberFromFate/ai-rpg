@@ -118,10 +118,53 @@ jobs:
           CI: 'true'
         run: npm run tauri --workspace @airpg/desktop -- android init --ci
 
+      # Stable signing key: without it every CI run gets a different debug key
+      # and a new APK cannot be installed over the previous build.
+      - name: Configure Android signing
+        env:
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('apps/desktop/src-tauri/gen/android/app/build.gradle.kts')
+          text = path.read_text()
+          if 'FileInputStream' not in text:
+              text = 'import java.io.FileInputStream\nimport java.util.Properties\n\n' + text
+          signing = '''    signingConfigs {
+                  create("release") {
+                      val keystorePropertiesFile = rootProject.file("keystore.properties")
+                      val keystoreProperties = Properties()
+                      if (keystorePropertiesFile.exists()) {
+                          keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+                      }
+                      keyAlias = keystoreProperties["keyAlias"] as String
+                      keyPassword = keystoreProperties["password"] as String
+                      storeFile = file(keystoreProperties["storeFile"] as String)
+                      storePassword = keystoreProperties["password"] as String
+                  }
+              }
+
+          '''
+          if 'signingConfigs' not in text:
+              text = text.replace('    buildTypes {', signing + '    buildTypes {', 1)
+          text = text.replace(
+              'getByName("release") {',
+              'getByName("release") {\n            signingConfig = signingConfigs.getByName("release")',
+              1,
+          )
+          path.write_text(text)
+          PY
+          echo "$ANDROID_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+          printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' \
+            "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" "$RUNNER_TEMP/keystore.jks" \
+            > apps/desktop/src-tauri/gen/android/keystore.properties
+
       # Provider traffic goes through Rust/reqwest, not the Android network
       # stack, so the cleartext policy of the webview does not apply here.
       - name: Build APK
-        run: npm run tauri --workspace @airpg/desktop -- android build --debug --target aarch64
+        run: npm run tauri --workspace @airpg/desktop -- android build --target aarch64
 
       - uses: actions/upload-artifact@v4
         with:
