@@ -2,7 +2,14 @@ import { useEffect, useState } from 'react'
 import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
 import { createInitialState, DEFAULT_MODULES, type Choice, type GameState, type ToolModules } from '@airpg/core'
-import { createCampaign, type BookSummary, type CampaignMode, type CampaignSummary } from '../lib/library'
+import {
+  createCampaign,
+  mergeBooks,
+  type BookMode,
+  type BookSummary,
+  type CampaignMode,
+  type CampaignSummary,
+} from '../lib/library'
 
 interface NewCampaignDialogProps {
   t: Translate
@@ -29,7 +36,8 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const firstBook = initialBookId ?? books[0]?.id ?? null
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState<CampaignMode>(firstBook ? 'book' : 'original')
-  const [bookId, setBookId] = useState<string | null>(firstBook)
+  const [bookIds, setBookIds] = useState<string[]>(firstBook ? [firstBook] : [])
+  const [bookMode, setBookMode] = useState<BookMode>('plot')
   const [premise, setPremise] = useState('')
   const [name, setName] = useState('')
   const [modules, setModules] = useState<ToolModules>({ ...DEFAULT_MODULES })
@@ -44,8 +52,13 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  const book = books.find((item) => item.id === bookId) ?? null
-  const suggested = title.trim() || (mode === 'book' && book ? book.title : '')
+  const selectedBooks = books.filter((item) => bookIds.includes(item.id))
+  const book = selectedBooks[0] ?? null
+  const suggested =
+    title.trim() ||
+    (mode === 'book' && selectedBooks.length > 0
+      ? selectedBooks.map((item) => item.title).join(' + ')
+      : '')
 
   const submit = async () => {
     const finalTitle = suggested.trim()
@@ -53,13 +66,21 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       setError(t('campaign.needTitle'))
       return
     }
-    if (mode === 'book' && !bookId) {
+    if (mode === 'book' && bookIds.length === 0) {
       setError(t('campaign.needBook'))
       return
     }
     setBusy(true)
     setError(null)
     try {
+      // Several books are stitched into one virtual volume, so the plot engine
+      // still works with a single book id and a single chapter sequence.
+      const campaignBookId =
+        mode === 'book' && bookIds.length > 1
+          ? (await mergeBooks(bookIds, null)).id
+          : mode === 'book'
+            ? bookIds[0]
+            : null
       const state: GameState = createInitialState({
         location: mode === 'book' && book ? book.title : locale === 'ru' ? 'Неизвестное место' : 'Unknown place',
         character: {
@@ -71,8 +92,9 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       const campaign = await createCampaign({
         title: finalTitle,
         mode,
-        bookId: mode === 'book' ? bookId : null,
+        bookId: campaignBookId,
         premise: premise.trim() || null,
+        bookMode,
         state,
         choices,
         modules,
@@ -135,24 +157,67 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
           </div>
 
           {mode === 'book' ? (
-            <div className="field">
-              <label className="field__label" htmlFor="campaign-book">
-                {t('campaign.field.book')}
-              </label>
-              <select
-                id="campaign-book"
-                className="input"
-                value={bookId ?? ''}
-                onChange={(event) => setBookId(event.target.value || null)}
-              >
-                {books.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.title}
-                    {item.author ? ` — ${item.author}` : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <>
+              <div className="field">
+                <span className="field__label">{t('campaign.field.book')}</span>
+                <div className="book-picker">
+                  {books.map((item) => {
+                    const active = bookIds.includes(item.id)
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`book-picker__item ${active ? 'is-active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          setBookIds((current) =>
+                            active
+                              ? current.filter((id) => id !== item.id)
+                              : [...current, item.id],
+                          )
+                        }
+                      >
+                        <span className="book-picker__mark" aria-hidden="true" />
+                        <span className="book-picker__text">
+                          <strong>{item.title}</strong>
+                          <small>
+                            {item.author ? `${item.author} · ` : ''}
+                            {item.chapters} гл.
+                          </small>
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="field__hint">
+                  {bookIds.length > 1
+                    ? t('campaign.field.bookMergeHint', { count: bookIds.length })
+                    : t('campaign.field.bookHint')}
+                </p>
+              </div>
+
+              <div className="field">
+                <span className="field__label">{t('campaign.field.bookMode')}</span>
+                <div className="mode-grid">
+                  <button
+                    type="button"
+                    className={`mode-card ${bookMode === 'plot' ? 'is-active' : ''}`}
+                    onClick={() => setBookMode('plot')}
+                  >
+                    <strong>{t('campaign.bookMode.plot')}</strong>
+                    <span>{t('campaign.bookMode.plotHint')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mode-card ${bookMode === 'universe' ? 'is-active' : ''}`}
+                    onClick={() => setBookMode('universe')}
+                  >
+                    <strong>{t('campaign.bookMode.universe')}</strong>
+                    <span>{t('campaign.bookMode.universeHint')}</span>
+                  </button>
+                </div>
+              </div>
+            </>
           ) : null}
 
           <div className="field">

@@ -1,5 +1,6 @@
 mod books;
 mod commands;
+mod engine;
 #[cfg(target_os = "macos")]
 mod menu;
 mod providers;
@@ -11,27 +12,39 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // Must be registered first: a second launch focuses the running window.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            use tauri::Manager;
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
                 .build(),
-        )
+        );
+
+    // Desktop-only plugins: single-instance, window-state and auto-update do
+    // not exist on Android/iOS.
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }))
+            .plugin(tauri_plugin_window_state::Builder::default().build())
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .plugin(tauri_plugin_process::init());
+    }
+
+    builder
         .setup(|app| {
             let database = store::open(app.handle())
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             app.manage(store::Db(std::sync::Mutex::new(database)));
+            app.manage(engine::EngineState(std::sync::Mutex::new(None)));
 
             // macOS: native menu in the system menu bar. Other platforms use the
             // in-app menu bar component, so no native menu is attached there.
@@ -76,13 +89,25 @@ pub fn run() {
             store::book_import,
             store::book_detail,
             store::book_chapter,
+            store::book_scene,
+            store::book_merge,
             store::book_delete,
             store::book_progress,
             store::campaign_create,
             store::campaign_detail,
             store::campaign_save,
             store::campaign_delete,
-            store::turn_append
+            store::turn_append,
+            engine::hardware_info,
+            engine::engine_install,
+            engine::engine_info,
+            engine::engine_start,
+            engine::engine_stop,
+            engine::engine_status,
+            engine::model_catalog,
+            engine::model_download,
+            engine::model_list,
+            engine::model_delete
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

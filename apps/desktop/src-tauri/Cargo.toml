@@ -1,6 +1,6 @@
 [package]
 name = "ai-rpg"
-version = "0.1.0"
+version = "0.2.0"
 description = "AI RPG — desktop narrative role-playing client"
 authors = ["AI RPG"]
 edition = "2021"
@@ -21,9 +21,8 @@ log = "0.4"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 futures-util = "0.3"
 tauri-plugin-log = "2"
-tauri-plugin-single-instance = "2"
-tauri-plugin-window-state = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
 
 # Library storage.
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -35,6 +34,17 @@ quick-xml = "0.36"
 encoding_rs = "0.8"
 chardetng = "0.1"
 pdf-extract = "0.7"
+
+# Local runtime: hardware probe, llama.cpp archives, GGUF catalogs.
+sysinfo = "0.33"
+flate2 = "1"
+tar = "0.4"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

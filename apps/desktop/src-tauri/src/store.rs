@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, State};
 
 pub struct Db(pub Mutex<Connection>);
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -24,6 +24,10 @@ fn now_ms() -> i64 {
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+fn default_book_mode() -> String {
+    "plot".to_string()
 }
 
 fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -65,6 +69,9 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     }
     if version < 2 {
         migrate_v2(connection)?;
+    }
+    if version < 3 {
+        migrate_v3(connection)?;
     }
     Ok(())
 }
@@ -150,6 +157,22 @@ fn migrate_v2(connection: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Book campaigns get a plot mode and a reading cursor inside the chapter.
+/// The cursor is what lets the model see only the next beat instead of the
+/// whole chapter, so it cannot spoil or shortcut the story.
+fn migrate_v3(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "BEGIN;
+             ALTER TABLE campaigns ADD COLUMN book_mode TEXT NOT NULL DEFAULT 'plot';
+             ALTER TABLE campaigns ADD COLUMN book_cursor INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /* ----------------------------- models ----------------------------- */
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +234,22 @@ pub struct BookText {
     pub chapters: i64,
 }
 
+/// One canon beat for plot-driven campaigns. `before` is already-played text
+/// for continuity, `fragment` is the only part the model may adapt this turn.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookScene {
+    pub chapter: i64,
+    pub chapters: i64,
+    pub title: String,
+    pub before: String,
+    pub fragment: String,
+    pub cursor: i64,
+    pub next_cursor: i64,
+    pub chars: i64,
+    pub chapter_end: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CampaignSummary {
@@ -221,6 +260,10 @@ pub struct CampaignSummary {
     pub book_title: Option<String>,
     pub premise: Option<String>,
     pub chapter: i64,
+    /// `plot` follows the book, `universe` only borrows its world.
+    pub book_mode: String,
+    /// Character offset inside the current chapter that the story has reached.
+    pub book_cursor: i64,
     pub modules: ToolModules,
     pub turns: i64,
     pub created_at: i64,
@@ -263,6 +306,8 @@ pub struct NewCampaign {
     pub mode: String,
     pub book_id: Option<String>,
     pub premise: Option<String>,
+    #[serde(default = "default_book_mode")]
+    pub book_mode: String,
     pub state: Value,
     pub choices: Value,
     #[serde(default)]
@@ -295,6 +340,8 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
         book_title: row.get("book_title").unwrap_or(None),
         premise: row.get("premise")?,
         chapter: row.get("chapter")?,
+        book_mode: row.get("book_mode").unwrap_or_else(|_| default_book_mode()),
+        book_cursor: row.get("book_cursor").unwrap_or(0),
         modules: row
             .get::<_, String>("modules_json")
             .ok()
@@ -311,7 +358,7 @@ const BOOK_SELECT: &str = "SELECT b.id, b.title, b.author, b.format, b.chapter_c
    FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id";
 
 const CAMPAIGN_SELECT: &str = "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
-        c.chapter, c.modules_json, c.created_at, c.updated_at,
+        c.chapter, c.book_mode, c.book_cursor, c.modules_json, c.created_at, c.updated_at,
         (SELECT COUNT(*) FROM turns t WHERE t.campaign_id = c.id) AS turn_count
    FROM campaigns c LEFT JOIN books b ON b.id = c.book_id";
 
@@ -471,6 +518,202 @@ pub fn book_chapter(db: State<'_, Db>, book_id: String, idx: i64) -> Result<Book
     })
 }
 
+/// Returns the next canon beat without revealing anything past it.
+///
+/// `cursor` is a character offset in the chapter. The model receives played
+/// text (`before`) for continuity and one `fragment` to dramatise. Whatever
+/// happens after the fragment stays hidden until the next turn, which is what
+/// keeps an LLM from racing to the chapter's ending.
+#[tauri::command]
+pub fn book_scene(
+    db: State<'_, Db>,
+    book_id: String,
+    chapter: i64,
+    cursor: i64,
+    back: i64,
+    ahead: i64,
+) -> Result<BookScene, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let chapters: i64 = connection
+        .query_row(
+            "SELECT chapter_count FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Книга не найдена: {error}"))?;
+    let clamped = chapter.clamp(0, (chapters - 1).max(0));
+
+    let (title, body): (String, String) = connection
+        .query_row(
+            "SELECT title, body FROM book_chapters WHERE book_id = ?1 AND idx = ?2",
+            params![book_id, clamped],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("Глава не найдена: {error}"))?;
+
+    let (before, fragment, next_cursor, total, chapter_end) =
+        scene_slice(&body, cursor, back, ahead);
+
+    Ok(BookScene {
+        chapter: clamped,
+        chapters,
+        title,
+        before,
+        fragment,
+        cursor: cursor.clamp(0, total),
+        next_cursor,
+        chars: total,
+        chapter_end,
+    })
+}
+
+/// Pure canon slicer: played text, the next beat, and how far the cursor moves.
+/// Never returns text past the next beat.
+fn scene_slice(body: &str, cursor: i64, back: i64, ahead: i64) -> (String, String, i64, i64, bool) {
+    let chars: Vec<char> = body.chars().collect();
+    let total = chars.len() as i64;
+    let cursor = cursor.clamp(0, total);
+    let back = back.max(0);
+    let ahead = ahead.max(200);
+
+    let before_start = (cursor - back).max(0);
+    let before: String = chars[before_start as usize..cursor as usize].iter().collect();
+
+    let window_end = (cursor + ahead).min(total);
+    let window: String = chars[cursor as usize..window_end as usize].iter().collect();
+    let chapter_end = window_end >= total;
+
+    // Prefer to stop on a paragraph boundary so a beat does not end mid-sentence.
+    let mut fragment = window.trim_end().to_string();
+    if !chapter_end {
+        if let Some(index) = fragment.rfind("\n\n") {
+            if index > fragment.len() / 3 {
+                fragment.truncate(index);
+            }
+        }
+    }
+    let fragment = fragment.trim_end().to_string();
+    let fragment_empty = fragment.is_empty();
+    let next_cursor = cursor + fragment.chars().count() as i64;
+
+    (
+        before,
+        fragment,
+        next_cursor,
+        total,
+        chapter_end && fragment_empty,
+    )
+}
+
+/// Merges several books into one virtual book, preserving the given order.
+/// Chapters keep their own titles, prefixed with the source book.
+#[tauri::command]
+pub fn book_merge(
+    db: State<'_, Db>,
+    book_ids: Vec<String>,
+    title: Option<String>,
+) -> Result<BookSummary, String> {
+    if book_ids.len() < 2 {
+        return Err("Для объединения нужны минимум две книги".to_string());
+    }
+
+    let mut connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+
+    let mut source_titles: Vec<String> = Vec::new();
+    let mut chapters: Vec<(String, String)> = Vec::new();
+
+    for book_id in &book_ids {
+        let source_title: String = transaction
+            .query_row(
+                "SELECT title FROM books WHERE id = ?1",
+                params![book_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Книга не найдена: {error}"))?;
+        let mut statement = transaction
+            .prepare("SELECT title, body FROM book_chapters WHERE book_id = ?1 ORDER BY idx")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![book_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        for (chapter_title, body) in rows {
+            if body.trim().is_empty() {
+                continue;
+            }
+            chapters.push((format!("{source_title} — {chapter_title}"), body));
+        }
+        source_titles.push(source_title);
+    }
+    drop(transaction);
+
+    if chapters.is_empty() {
+        return Err("В выбранных книгах нет текста".to_string());
+    }
+
+    let merged_title = title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| source_titles.join(" + "));
+    let id = new_id();
+    let words: i64 = chapters
+        .iter()
+        .map(|(_, body)| body.split_whitespace().count() as i64)
+        .sum();
+    let chars: i64 = chapters
+        .iter()
+        .map(|(_, body)| body.chars().count() as i64)
+        .sum();
+
+    let mut connection = connection;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "INSERT INTO books (id, title, author, format, source_path, chapter_count, words, chars, added_at)
+             VALUES (?1, ?2, NULL, 'merged', NULL, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                merged_title,
+                chapters.len() as i64,
+                words,
+                chars,
+                now_ms()
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    for (index, (chapter_title, body)) in chapters.iter().enumerate() {
+        transaction
+            .execute(
+                "INSERT INTO book_chapters (book_id, idx, title, body, words) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    index as i64,
+                    chapter_title,
+                    body,
+                    body.split_whitespace().count() as i64
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+
+    connection
+        .query_row(
+            &format!("{BOOK_SELECT} WHERE b.id = ?1"),
+            params![id],
+            book_row,
+        )
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub fn book_delete(db: State<'_, Db>, book_id: String) -> Result<(), String> {
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
@@ -516,14 +759,15 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
     let timestamp = now_ms();
     connection
         .execute(
-            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, state_json, choices_json, modules_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?9)",
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, state_json, choices_json, modules_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?10)",
             params![
                 id,
                 input.title.trim(),
                 input.mode,
                 input.book_id,
                 input.premise,
+                input.book_mode,
                 serde_json::to_string(&input.state).unwrap_or_else(|_| "{}".to_string()),
                 serde_json::to_string(&input.choices).unwrap_or_else(|_| "[]".to_string()),
                 serde_json::to_string(&input.modules).unwrap_or_else(|_| "{}".to_string()),
@@ -601,6 +845,7 @@ pub fn campaign_save(
     state: Value,
     choices: Value,
     chapter: Option<i64>,
+    book_cursor: Option<i64>,
     modules: Option<ToolModules>,
 ) -> Result<(), String> {
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
@@ -611,7 +856,8 @@ pub fn campaign_save(
         .execute(
             "UPDATE campaigns SET state_json = ?2, choices_json = ?3,
                 chapter = COALESCE(?4, chapter),
-                modules_json = COALESCE(?5, modules_json), updated_at = ?6
+                modules_json = COALESCE(?5, modules_json),
+                book_cursor = COALESCE(?7, book_cursor), updated_at = ?6
               WHERE id = ?1",
             params![
                 campaign_id,
@@ -619,7 +865,8 @@ pub fn campaign_save(
                 serde_json::to_string(&choices).unwrap_or_else(|_| "[]".to_string()),
                 chapter,
                 modules_json,
-                now_ms()
+                now_ms(),
+                book_cursor
             ],
         )
         .map_err(|error| error.to_string())?;
@@ -757,6 +1004,42 @@ mod tests {
             )
             .unwrap();
         id
+    }
+
+    #[test]
+    fn canon_slice_never_leaks_future_text() {
+        let chapter = format!(
+            "{}\n\n{}\n\n{}",
+            "Первый фрагмент ".repeat(60),
+            "Второй фрагмент ".repeat(60),
+            "РАЗВЯЗКА, которую знать рано ".repeat(60)
+        );
+        let (before, fragment, next, _total, end) = scene_slice(&chapter, 0, 400, 900);
+        assert!(before.is_empty());
+        assert!(fragment.chars().count() <= 900);
+        assert!(!fragment.contains("РАЗВЯЗКА"));
+        assert!(!end);
+        assert!(next > 0);
+
+        let (played, next_fragment, next2, _total, _end) = scene_slice(&chapter, next, 400, 900);
+        assert!(!played.is_empty(), "played text gives continuity");
+        assert!(next2 > next);
+        assert!(!next_fragment.contains("РАЗВЯЗКА"));
+    }
+
+    #[test]
+    fn canon_slice_reports_the_end_of_a_chapter() {
+        let chapter = "Короткая глава.";
+        let (_before, fragment, next, total, end) = scene_slice(chapter, 0, 100, 1000);
+        assert_eq!(fragment, chapter);
+        assert_eq!(next, total);
+        // The beat itself is still playable; the end is reported once consumed.
+        assert!(!end);
+
+        let (_before, fragment, next, total, end) = scene_slice(chapter, total, 100, 1000);
+        assert!(fragment.is_empty());
+        assert_eq!(next, total);
+        assert!(end);
     }
 
     #[test]

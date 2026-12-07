@@ -13,9 +13,10 @@ import {
 } from '@airpg/core'
 import {
   appendTurn,
-  bookChapter,
+  bookScene,
   campaignDetail,
   saveCampaign,
+  type BookScene,
   type CampaignDetail,
   type TurnRecord,
 } from '../lib/library'
@@ -186,7 +187,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
   const [pending, setPending] = useState<Pending | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
-  const [chapterText, setChapterText] = useState<string | null>(null)
+  const [scene, setScene] = useState<BookScene | null>(null)
   const feedRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -212,23 +213,27 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
     setProviders(loadProviders().filter((item) => item.baseUrl.trim() && item.model.trim()))
   }, [])
 
-  const loadChapter = useCallback(
-    (index: number) => {
+  const loadScene = useCallback(
+    (index: number, cursor: number) => {
       if (!detail?.campaign.bookId) return
-      void bookChapter(detail.campaign.bookId, index)
-        .then((text) => setChapterText(text.body.slice(0, 9000)))
-        .catch(() => setChapterText(null))
+      void bookScene(detail.campaign.bookId, index, cursor, 0, 1400)
+        .then(setScene)
+        .catch(() => setScene(null))
     },
     [detail?.campaign.bookId],
   )
 
   useEffect(() => {
-    if (!detail || detail.campaign.mode !== 'book') {
-      setChapterText(null)
+    if (
+      !detail ||
+      detail.campaign.mode !== 'book' ||
+      detail.campaign.bookMode !== 'plot'
+    ) {
+      setScene(null)
       return
     }
-    loadChapter(detail.campaign.chapter)
-  }, [detail, loadChapter])
+    loadScene(detail.campaign.chapter, detail.campaign.bookCursor)
+  }, [detail, loadScene])
 
   const provider = activeProvider(providerId || null)
 
@@ -246,12 +251,24 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
   }, [turns.length, pending?.text, pending?.tools.length, pending])
 
   const persist = useCallback(
-    async (nextState: GameState, nextChoices: Choice[], nextModules?: ToolModules) => {
+    async (
+      nextState: GameState,
+      nextChoices: Choice[],
+      nextModules?: ToolModules,
+      nextCursor?: number,
+    ) => {
       setState(nextState)
       setChoices(nextChoices)
       if (nextModules) setModules(nextModules)
+      if (nextCursor !== undefined) {
+        setDetail((current) =>
+          current
+            ? { ...current, campaign: { ...current.campaign, bookCursor: nextCursor } }
+            : current,
+        )
+      }
       try {
-        await saveCampaign(campaignId, nextState, nextChoices, undefined, nextModules)
+        await saveCampaign(campaignId, nextState, nextChoices, undefined, nextCursor, nextModules)
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
       }
@@ -273,10 +290,46 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
       setDraft('')
       setPending({ action, text: '', tools: [] })
       try {
-        const context =
-          detail?.campaign.mode === 'book'
-            ? [detail.campaign.premise, chapterText].filter(Boolean).join('\n\n')
-            : detail?.campaign.premise ?? undefined
+        let context: string | undefined = detail?.campaign.premise ?? undefined
+        let nextCursor: number | undefined
+
+        if (detail?.campaign.mode === 'book' && detail.campaign.bookId) {
+          if (detail.campaign.bookMode === 'universe') {
+            const world = detail.campaign.bookTitle ?? detail.campaign.title
+            context = [
+              detail.campaign.premise,
+              `Вселенная книги «${world}». Сюжет книги не разыгрывается и не пересказывается: ` +
+                'используй только её мир, тон, правила и реалии. Игрок свободно действует в этом мире.',
+            ]
+              .filter(Boolean)
+              .join('\n\n')
+          } else {
+            // Only the next beat goes to the model. It never sees what happens
+            // later in the chapter, so it cannot spoil or skip ahead.
+            const beat = await bookScene(
+              detail.campaign.bookId,
+              detail.campaign.chapter,
+              detail.campaign.bookCursor,
+              1600,
+              1400,
+            )
+            if (!beat.fragment.trim()) {
+              setError(t('game.chapterFinished'))
+              setPending(null)
+              return
+            }
+            context = [
+              detail.campaign.premise,
+              beat.before.trim()
+                ? `УЖЕ ПРОИЗОШЛО В КНИГЕ (для непрерывности, не пересказывай заново):\n${beat.before}`
+                : '',
+              `СЛЕДУЮЩИЙ ФРАГМЕНТ КНИГИ — разыграй именно эти события:\n${beat.fragment}`,
+            ]
+              .filter(Boolean)
+              .join('\n\n')
+            nextCursor = beat.nextCursor
+          }
+        }
 
         const result = await runScene({
           provider,
@@ -305,7 +358,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
           result.warnings,
         )
         setTurns((previous) => [...previous, record])
-        await persist(result.state, result.choices)
+        await persist(result.state, result.choices, undefined, nextCursor)
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
         setDraft(action)
@@ -313,22 +366,23 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
         setPending(null)
       }
     },
-    [campaignId, chapterText, detail, locale, modules, pending, persist, provider, state, t, turns],
+    [campaignId, detail, locale, modules, pending, persist, provider, state, t, turns],
   )
 
   const changeChapter = useCallback(
     async (delta: number) => {
       if (!detail || !state) return
-      const next = Math.max(0, detail.campaign.chapter + delta)
-      setDetail({ ...detail, campaign: { ...detail.campaign, chapter: next } })
-      loadChapter(next)
+      const limit = scene && scene.chapters > 0 ? scene.chapters - 1 : Number.MAX_SAFE_INTEGER
+      const next = Math.max(0, Math.min(limit, detail.campaign.chapter + delta))
+      setDetail({ ...detail, campaign: { ...detail.campaign, chapter: next, bookCursor: 0 } })
+      loadScene(next, 0)
       try {
-        await saveCampaign(campaignId, state, choices, next, modules)
+        await saveCampaign(campaignId, state, choices, next, 0, modules)
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
       }
     },
-    [campaignId, choices, detail, loadChapter, modules, state],
+    [campaignId, choices, detail, loadScene, modules, scene, state],
   )
 
   const toggleModule = useCallback(
@@ -337,7 +391,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
       const next = { ...modules, [key]: !modules[key] }
       setModules(next)
       try {
-        await saveCampaign(campaignId, state, choices, undefined, next)
+        await saveCampaign(campaignId, state, choices, undefined, undefined, next)
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
       }
@@ -377,16 +431,29 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
           <h1 className="reader__bookTitle">{detail.campaign.title}</h1>
           <p className="reader__bookAuthor">
             {detail.campaign.mode === 'book'
-              ? detail.campaign.bookTitle ?? t('library.mode.book')
+              ? `${detail.campaign.bookTitle ?? t('library.mode.book')} · ${
+                  detail.campaign.bookMode === 'universe'
+                    ? t('campaign.bookMode.universe')
+                    : t('campaign.bookMode.plot')
+                }`
               : t('library.mode.original')}
           </p>
         </div>
 
-        {detail.campaign.mode === 'book' ? (
+        {detail.campaign.mode === 'book' && detail.campaign.bookMode === 'plot' ? (
           <div className="chapter-stepper">
             <span className="chapter-stepper__label">
               {t('game.chapterLabel', { current: detail.campaign.chapter + 1 })}
+              {scene ? ` / ${scene.chapters}` : ''}
             </span>
+            {scene?.title ? <span className="chapter-stepper__title">{scene.title}</span> : null}
+            <div className="chapter-progress">
+              <span
+                style={{
+                  width: `${scene && scene.chars > 0 ? Math.min(100, Math.round((scene.cursor / scene.chars) * 100)) : 0}%`,
+                }}
+              />
+            </div>
             <div className="chapter-stepper__row">
               <Button variant="ghost" onClick={() => void changeChapter(-1)} disabled={detail.campaign.chapter === 0}>
                 ←
@@ -395,6 +462,9 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
                 →
               </Button>
             </div>
+            {scene?.chapterEnd ? (
+              <p className="hint">{t('game.chapterFinishedHint')}</p>
+            ) : null}
           </div>
         ) : null}
 

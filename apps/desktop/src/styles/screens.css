@@ -910,6 +910,50 @@
   }
 }
 
+/* Phones and small tablets: one column, tool sidebar moves below the prose. */
+@media (max-width: 760px) {
+  .game {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 100vh;
+  }
+
+  .game__sidebar {
+    display: none;
+  }
+
+  .game__stage {
+    min-height: 100vh;
+  }
+
+  .settings__body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .settings__nav {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .screen__head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .engine-item,
+  .model-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ---------- Library: tabs, cards, empty states ---------- */
 
 .library__tabs {
@@ -1226,6 +1270,162 @@
   white-space: pre-wrap;
 }
 
+/* ---------- Local engine ---------- */
+
+.engine-hardware {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.engine-hardware__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.engine-hardware__row strong {
+  color: var(--text);
+  font-weight: 500;
+  text-align: right;
+}
+
+.engine-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.engine-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+}
+
+.engine-item__main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.engine-item__main span,
+.engine-item__main small {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.model-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+}
+
+.model-item.is-recommended {
+  border-color: var(--accent-dim);
+}
+
+.model-item__main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.model-item__main strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.model-item__badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent, #1a1512);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.model-item__meta {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.model-progress {
+  position: relative;
+  height: 5px;
+  margin-top: 4px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.model-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.model-progress em {
+  position: absolute;
+  right: 0;
+  top: 6px;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  font-style: normal;
+}
+
+.update-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.update-card__notes {
+  margin: 0;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.update-progress {
+  margin-top: 12px;
+  margin-bottom: 16px;
+}
+
 /* ---------- Game extras ---------- */
 
 .chapter-stepper {
@@ -1246,6 +1446,94 @@
 .chapter-stepper__row {
   display: flex;
   gap: 6px;
+}
+
+.chapter-stepper__title {
+  display: block;
+  font-size: 12.5px;
+  color: var(--text);
+  margin-bottom: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chapter-progress {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.chapter-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.book-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.book-picker__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.book-picker__item:hover {
+  border-color: var(--accent-dim);
+}
+
+.book-picker__item.is-active {
+  border-color: var(--accent);
+  background: var(--panel-raised, var(--panel));
+}
+
+.book-picker__mark {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  flex: none;
+}
+
+.book-picker__item.is-active .book-picker__mark {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.book-picker__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.book-picker__text strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.book-picker__text small {
+  font-size: 11.5px;
+  color: var(--text-dim);
 }
 
 .composer__tools {

@@ -36,6 +36,20 @@ export interface BookText {
 }
 
 export type CampaignMode = 'original' | 'book'
+/** `plot` follows the book beat by beat, `universe` only borrows its world. */
+export type BookMode = 'plot' | 'universe'
+
+export interface BookScene {
+  chapter: number
+  chapters: number
+  title: string
+  before: string
+  fragment: string
+  cursor: number
+  nextCursor: number
+  chars: number
+  chapterEnd: boolean
+}
 
 export interface CampaignSummary {
   id: string
@@ -45,6 +59,8 @@ export interface CampaignSummary {
   bookTitle: string | null
   premise: string | null
   chapter: number
+  bookMode: BookMode
+  bookCursor: number
   modules: ToolModules
   turns: number
   createdAt: number
@@ -79,6 +95,7 @@ export interface NewCampaignInput {
   mode: CampaignMode
   bookId: string | null
   premise: string | null
+  bookMode: BookMode
   state: GameState
   choices: Choice[]
   modules: ToolModules
@@ -108,6 +125,22 @@ export async function bookChapter(bookId: string, idx: number): Promise<BookText
   return invoke<BookText>('book_chapter', { bookId, idx })
 }
 
+/** Next canon beat for plot campaigns; nothing past `fragment` is revealed. */
+export async function bookScene(
+  bookId: string,
+  chapter: number,
+  cursor: number,
+  back = 1400,
+  ahead = 1400,
+): Promise<BookScene> {
+  return invoke<BookScene>('book_scene', { bookId, chapter, cursor, back, ahead })
+}
+
+/** Creates a virtual book from several sources, preserving their order. */
+export async function mergeBooks(bookIds: string[], title: string | null): Promise<BookSummary> {
+  return invoke<BookSummary>('book_merge', { bookIds, title })
+}
+
 export async function deleteBook(bookId: string): Promise<void> {
   await invoke('book_delete', { bookId })
 }
@@ -129,9 +162,10 @@ export async function saveCampaign(
   state: GameState,
   choices: Choice[],
   chapter?: number,
+  bookCursor?: number,
   modules?: ToolModules,
 ): Promise<void> {
-  await invoke('campaign_save', { campaignId, state, choices, chapter, modules })
+  await invoke('campaign_save', { campaignId, state, choices, chapter, bookCursor, modules })
 }
 
 export async function deleteCampaign(campaignId: string): Promise<void> {

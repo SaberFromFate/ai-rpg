@@ -1,5 +1,7 @@
 import { Button, Icon, Panel, Segmented, type IconName, type Locale, type Translate } from '@airpg/ui'
+import { EnginePanel } from '../components/EnginePanel'
 import { ProvidersPanel } from '../components/ProvidersPanel'
+import { UpdatePanel } from '../components/UpdatePanel'
 import {
   MEASURE_MAX,
   MEASURE_MIN,
@@ -20,9 +22,19 @@ interface SettingsScreenProps {
   platform: PlatformInfo | null
 }
 
-const TABS: ReadonlyArray<{ id: SettingsTab; icon: IconName; labelKey: 'settings.tab.appearance' | 'settings.tab.providers' | 'settings.tab.language' | 'settings.tab.about' }> = [
+const TABS: ReadonlyArray<{
+  id: SettingsTab
+  icon: IconName
+  labelKey:
+    | 'settings.tab.appearance'
+    | 'settings.tab.providers'
+    | 'settings.tab.engine'
+    | 'settings.tab.language'
+    | 'settings.tab.about'
+}> = [
   { id: 'appearance', icon: 'palette', labelKey: 'settings.tab.appearance' },
   { id: 'providers', icon: 'server', labelKey: 'settings.tab.providers' },
+  { id: 'engine', icon: 'spark', labelKey: 'settings.tab.engine' },
   { id: 'language', icon: 'globe', labelKey: 'settings.tab.language' },
   { id: 'about', icon: 'info', labelKey: 'settings.tab.about' },
 ]
@@ -39,6 +51,11 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
     { value: 'en', label: t('settings.language.en') },
   ]
 
+  // Running a local llama.cpp server is a desktop feature; Android has no
+  // usable process API for it, so the tab is hidden there.
+  const mobile = platform?.os === 'android' || platform?.os === 'ios'
+  const tabs = mobile ? TABS.filter((entry) => entry.id !== 'engine') : TABS
+
   return (
     <div className="screen settings">
       <header className="screen__head">
@@ -47,7 +64,7 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
 
       <div className="settings__body">
         <nav className="settings__nav">
-          {TABS.map((entry) => (
+          {tabs.map((entry) => (
             <button
               key={entry.id}
               type="button"
@@ -114,6 +131,8 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
 
           {tab === 'providers' ? <ProvidersPanel t={t} /> : null}
 
+          {tab === 'engine' ? <EnginePanel t={t} /> : null}
+
           {tab === 'language' ? (
             <Panel title={t('settings.language.title')}>
               <Segmented
@@ -127,24 +146,27 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
           ) : null}
 
           {tab === 'about' ? (
-            <Panel title={t('app.name')}>
-              <p className="about__tagline">{t('app.tagline')}</p>
-              <p className="about__description">{t('settings.about.description')}</p>
-              <dl className="about__rows">
-                <div className="about__row">
-                  <dt>{t('settings.about.version')}</dt>
-                  <dd>{platform?.version ?? '0.1.0'}</dd>
-                </div>
-                <div className="about__row">
-                  <dt>{t('settings.about.platform')}</dt>
-                  <dd>{platform ? `${platform.os} · ${platform.arch}` : '—'}</dd>
-                </div>
-                <div className="about__row">
-                  <dt>{t('settings.about.stage')}</dt>
-                  <dd>{t('settings.about.stageValue')}</dd>
-                </div>
-              </dl>
-            </Panel>
+            <>
+              <Panel title={t('app.name')}>
+                <p className="about__tagline">{t('app.tagline')}</p>
+                <p className="about__description">{t('settings.about.description')}</p>
+                <dl className="about__rows">
+                  <div className="about__row">
+                    <dt>{t('settings.about.version')}</dt>
+                    <dd>{platform?.version ?? '0.1.0'}</dd>
+                  </div>
+                  <div className="about__row">
+                    <dt>{t('settings.about.platform')}</dt>
+                    <dd>{platform ? `${platform.os} · ${platform.arch}` : '—'}</dd>
+                  </div>
+                  <div className="about__row">
+                    <dt>{t('settings.about.stage')}</dt>
+                    <dd>{t('settings.about.stageValue')}</dd>
+                  </div>
+                </dl>
+              </Panel>
+              <UpdatePanel t={t} platform={platform} />
+            </>
           ) : null}
         </div>
       </div>
