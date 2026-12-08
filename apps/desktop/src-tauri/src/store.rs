@@ -976,7 +976,12 @@ fn extract_characters(text: &str) -> Vec<BookCharacter> {
 }
 
 #[tauri::command]
-pub fn book_characters(db: State<'_, Db>, book_id: String) -> Result<Vec<BookCharacter>, String> {
+pub async fn book_characters(
+    db: State<'_, Db>,
+    book_id: String,
+) -> Result<Vec<BookCharacter>, String> {
+    // This scans the whole book on a fallback path, so it must not run on the
+    // UI thread. The async command keeps the window responsive on big novels.
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
     let profile: Option<String> = connection
         .query_row(
@@ -993,7 +998,9 @@ pub fn book_characters(db: State<'_, Db>, book_id: String) -> Result<Vec<BookCha
         }
     }
     let text = all_book_text(&connection, &book_id)?;
-    Ok(extract_characters(&text))
+    let sample: String = text.chars().take(500_000).collect();
+    drop(connection);
+    Ok(extract_characters(&sample))
 }
 
 #[tauri::command]

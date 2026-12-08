@@ -240,6 +240,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   // modes: the plot mode also uses the full chapter fetched per turn.
   useEffect(() => {
     const bookId = detail?.campaign.bookId
+    const chapter = detail?.campaign.chapter ?? 0
     if (!bookId) {
       setProfile(null)
       setBookExcerpt('')
@@ -251,15 +252,15 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         if (!cancelled) setProfile(value)
       })
       .catch(() => undefined)
-    void bookChapter(bookId, 0)
-      .then((chapter) => {
-        if (!cancelled) setBookExcerpt(chapter.body.slice(0, 5000))
+    void bookChapter(bookId, chapter)
+      .then((value) => {
+        if (!cancelled) setBookExcerpt(value.body.slice(0, 5000))
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
-  }, [detail?.campaign.bookId])
+  }, [detail?.campaign.bookId, detail?.campaign.chapter])
 
   const loadScene = useCallback(
     (index: number, cursor: number) => {

@@ -5,9 +5,8 @@
   flex-direction: column;
   height: 100vh;
   height: 100dvh;
-  /* Android/iOS draw the webview under the system bars. */
+  /* Android/iOS draw the webview under the system status bar. */
   padding-top: env(safe-area-inset-top, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
   background: var(--bg);
 }
 
@@ -336,6 +335,7 @@ body[data-os='ios'] .menubar {
   flex-direction: column;
   width: min(320px, 86vw);
   max-height: 100dvh;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   background: var(--bg-elev);
   border-right: 1px solid var(--line-strong);
   box-shadow: var(--shadow);
