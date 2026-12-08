@@ -2,13 +2,20 @@ import { useEffect, useState } from 'react'
 import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
 import { createInitialState, DEFAULT_MODULES, type Choice, type GameState, type ToolModules } from '@airpg/core'
+import { activeProvider } from '../lib/engine'
+import { extractBookProfile } from '../lib/bookProfile'
 import {
+  bookCharacters,
+  bookProfile,
   createCampaign,
   mergeBooks,
+  saveBookProfile,
+  type BookCharacter,
   type BookMode,
   type BookSummary,
   type CampaignMode,
   type CampaignSummary,
+  type CastMember,
 } from '../lib/library'
 
 interface NewCampaignDialogProps {
@@ -43,6 +50,14 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [modules, setModules] = useState<ToolModules>({ ...DEFAULT_MODULES })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [heroes, setHeroes] = useState<BookCharacter[]>([])
+  const [heroId, setHeroId] = useState('')
+  const [charMode, setCharMode] = useState<'hero' | 'custom'>('hero')
+  const [description, setDescription] = useState('')
+  const [replaces, setReplaces] = useState('')
+  const [profileReady, setProfileReady] = useState(false)
+  const [profileBusy, setProfileBusy] = useState(false)
+  const [profileStatus, setProfileStatus] = useState<string | null>(null)
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -54,6 +69,71 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
 
   const selectedBooks = books.filter((item) => bookIds.includes(item.id))
   const book = selectedBooks[0] ?? null
+  const singleBook = selectedBooks.length === 1 ? selectedBooks[0] : null
+
+  // Character helpers come from the optional model profile; before it exists
+  // the Rust side falls back to frequent capitalised names in the text.
+  useEffect(() => {
+    if (mode !== 'book' || !book) {
+      setHeroes([])
+      setProfileReady(false)
+      setProfileStatus(null)
+      return
+    }
+    let cancelled = false
+    setProfileStatus(null)
+    void bookProfile(book.id)
+      .then((profile) => {
+        if (cancelled) return
+        setProfileReady(Boolean(profile))
+        if (profile && profile.characters.length > 0) {
+          setHeroes(profile.characters)
+        } else {
+          return bookCharacters(book.id).then((fallback) => {
+            if (!cancelled) setHeroes(fallback)
+          })
+        }
+        return undefined
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [book, mode])
+
+  useEffect(() => {
+    if (heroId && heroes.some((hero) => hero.name === heroId)) return
+    const first = heroes[0]?.name ?? ''
+    setHeroId(first)
+    if (charMode === 'hero' && first) setName(first)
+  }, [heroes, heroId, charMode])
+
+  const extractProfile = async () => {
+    if (!singleBook) {
+      setError(t('campaign.profile.needOneBook'))
+      return
+    }
+    const provider = activeProvider()
+    if (!provider) {
+      setError(t('campaign.profile.needProvider'))
+      return
+    }
+    setProfileBusy(true)
+    setProfileStatus(null)
+    setError(null)
+    try {
+      const profile = await extractBookProfile(singleBook.id, provider, locale)
+      await saveBookProfile(singleBook.id, profile)
+      setProfileReady(true)
+      if (profile.characters.length > 0) setHeroes(profile.characters)
+      setProfileStatus(t('campaign.profile.ready', { count: profile.characters.length }))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
   const suggested =
     title.trim() ||
     (mode === 'book' && selectedBooks.length > 0
@@ -81,11 +161,25 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
           : mode === 'book'
             ? bookIds[0]
             : null
+      const fallbackName = locale === 'ru' ? 'Путник' : 'Wanderer'
+      const playerName = name.trim() || heroId || fallbackName
+      const cast: CastMember[] =
+        mode === 'book'
+          ? [
+              {
+                name: playerName,
+                role: charMode === 'hero' ? t('campaign.playAs.heroRole') : t('campaign.playAs.customRole'),
+                description: charMode === 'custom' ? description.trim() : '',
+                replaces: charMode === 'custom' ? replaces : '',
+                player: true,
+              },
+            ]
+          : []
       const state: GameState = createInitialState({
         location: mode === 'book' && book ? book.title : locale === 'ru' ? 'Неизвестное место' : 'Unknown place',
         character: {
           ...createInitialState().character,
-          name: name.trim() || (locale === 'ru' ? 'Путник' : 'Wanderer'),
+          name: playerName,
         },
       })
       const choices: Choice[] = STARTING_CHOICES[locale].map((text) => ({ text }))
@@ -98,6 +192,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
         state,
         choices,
         modules,
+        cast,
       })
       onCreated(campaign)
     } catch (reason) {
@@ -220,18 +315,163 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
             </>
           ) : null}
 
-          <div className="field">
-            <label className="field__label" htmlFor="campaign-name">
-              {t('campaign.field.character')}
-            </label>
-            <input
-              id="campaign-name"
-              className="input"
-              value={name}
-              placeholder={locale === 'ru' ? 'Путник' : 'Wanderer'}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </div>
+          {mode === 'book' ? (
+            <>
+              <div className="field">
+                <span className="field__label">{t('campaign.field.playAs')}</span>
+                <div className="mode-grid">
+                  <button
+                    type="button"
+                    className={`mode-card ${charMode === 'hero' ? 'is-active' : ''}`}
+                    onClick={() => {
+                      setCharMode('hero')
+                      if (heroId) setName(heroId)
+                    }}
+                  >
+                    <strong>{t('campaign.playAs.hero')}</strong>
+                    <span>{t('campaign.playAs.heroHint')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mode-card ${charMode === 'custom' ? 'is-active' : ''}`}
+                    onClick={() => setCharMode('custom')}
+                  >
+                    <strong>{t('campaign.playAs.custom')}</strong>
+                    <span>{t('campaign.playAs.customHint')}</span>
+                  </button>
+                </div>
+              </div>
+
+              {charMode === 'hero' ? (
+                <div className="field">
+                  <label className="field__label" htmlFor="campaign-hero">
+                    {t('campaign.field.bookHero')}
+                  </label>
+                  {heroes.length > 0 ? (
+                    <select
+                      id="campaign-hero"
+                      className="input"
+                      value={heroId}
+                      onChange={(event) => {
+                        setHeroId(event.target.value)
+                        setName(event.target.value)
+                      }}
+                    >
+                      {heroes.map((hero) => (
+                        <option key={hero.name} value={hero.name}>
+                          {hero.name}
+                          {hero.role ? ` — ${hero.role}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="campaign-hero"
+                      className="input"
+                      value={name}
+                      placeholder={t('campaign.heroPlaceholder')}
+                      onChange={(event) => setName(event.target.value)}
+                    />
+                  )}
+                  <p className="field__hint">
+                    {heroes.length > 0 ? t('campaign.field.bookHeroHint') : t('campaign.heroFallback')}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-name">
+                      {t('campaign.field.character')}
+                    </label>
+                    <input
+                      id="campaign-name"
+                      className="input"
+                      value={name}
+                      placeholder={locale === 'ru' ? 'Путник' : 'Wanderer'}
+                      onChange={(event) => setName(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-desc">
+                      {t('campaign.field.heroDescription')}
+                    </label>
+                    <textarea
+                      id="campaign-desc"
+                      className="input input--area"
+                      rows={3}
+                      value={description}
+                      placeholder={t('campaign.field.heroDescriptionPlaceholder')}
+                      onChange={(event) => setDescription(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-replaces">
+                      {t('campaign.field.replace')}
+                    </label>
+                    {heroes.length > 0 ? (
+                      <select
+                        id="campaign-replaces"
+                        className="input"
+                        value={replaces}
+                        onChange={(event) => setReplaces(event.target.value)}
+                      >
+                        <option value="">{t('campaign.field.replaceNone')}</option>
+                        {heroes.map((hero) => (
+                          <option key={hero.name} value={hero.name}>
+                            {hero.name}
+                            {hero.role ? ` — ${hero.role}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        id="campaign-replaces"
+                        className="input"
+                        value={replaces}
+                        placeholder={t('campaign.field.replacePlaceholder')}
+                        onChange={(event) => setReplaces(event.target.value)}
+                      />
+                    )}
+                    <p className="field__hint">{t('campaign.field.replaceHint')}</p>
+                  </div>
+                </>
+              )}
+
+              <div className="field profile-box">
+                <span className="field__label">{t('campaign.profile.title')}</span>
+                <p className="field__hint">
+                  {profileReady ? t('campaign.profile.exists') : t('campaign.profile.hint')}
+                </p>
+                <div className="field__row">
+                  <Button
+                    variant="ghost"
+                    onClick={() => void extractProfile()}
+                    disabled={profileBusy || busy || !singleBook}
+                  >
+                    {profileBusy
+                      ? t('campaign.profile.extracting')
+                      : profileReady
+                        ? t('campaign.profile.refresh')
+                        : t('campaign.profile.extract')}
+                  </Button>
+                  {profileStatus ? <span className="value">{profileStatus}</span> : null}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="field">
+              <label className="field__label" htmlFor="campaign-name">
+                {t('campaign.field.character')}
+              </label>
+              <input
+                id="campaign-name"
+                className="input"
+                value={name}
+                placeholder={locale === 'ru' ? 'Путник' : 'Wanderer'}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </div>
+          )}
 
           <div className="field">
             <label className="field__label" htmlFor="campaign-premise">

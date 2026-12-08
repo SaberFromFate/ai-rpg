@@ -126,6 +126,39 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                   </Button>
                 </div>
               </Panel>
+
+              <Panel title={t('settings.appearance.layout')}>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={preferences.fullscreen}
+                    onChange={(event) => onChange({ fullscreen: event.target.checked })}
+                  />
+                  <span>{t('settings.appearance.fullscreen')}</span>
+                </label>
+                <p className="hint">{t('settings.appearance.fullscreenHint')}</p>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={preferences.autoHideSidebar}
+                    onChange={(event) => onChange({ autoHideSidebar: event.target.checked })}
+                  />
+                  <span>{t('settings.appearance.autoHideSidebar')}</span>
+                </label>
+                <p className="hint">{t('settings.appearance.autoHideSidebarHint')}</p>
+              </Panel>
+
+              <Panel title={t('settings.appearance.books')}>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={preferences.autoProfileOnImport}
+                    onChange={(event) => onChange({ autoProfileOnImport: event.target.checked })}
+                  />
+                  <span>{t('settings.appearance.autoProfile')}</span>
+                </label>
+                <p className="hint">{t('settings.appearance.autoProfileHint')}</p>
+              </Panel>
             </>
           ) : null}
 
@@ -153,7 +186,7 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 <dl className="about__rows">
                   <div className="about__row">
                     <dt>{t('settings.about.version')}</dt>
-                    <dd>{platform?.version ?? '0.1.0'}</dd>
+                    <dd>{platform?.version ?? '0.3.0'}</dd>
                   </div>
                   <div className="about__row">
                     <dt>{t('settings.about.platform')}</dt>

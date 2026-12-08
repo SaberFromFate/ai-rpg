@@ -34,6 +34,10 @@ export interface ModelSuggestion {
   note: string
   fits: boolean
   recommended: boolean
+  /** Mixture-of-experts: inactive experts can stay in RAM while active layers use the GPU. */
+  moe: boolean
+  /** Active parameters per token for MoE models. */
+  active: string
 }
 
 export interface LocalModel {
@@ -59,6 +63,10 @@ export async function engineInfo(engine: 'llama' | 'ik'): Promise<EngineInfo> {
 
 export async function engineInstall(engine: 'llama' | 'ik'): Promise<EngineInfo> {
   return invoke<EngineInfo>('engine_install', { engine })
+}
+
+export async function engineDelete(engine: 'llama' | 'ik'): Promise<void> {
+  await invoke('engine_delete', { engine })
 }
 
 export async function modelCatalog(): Promise<ModelSuggestion[]> {

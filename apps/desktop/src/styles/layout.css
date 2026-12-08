@@ -3,7 +3,11 @@
 .app {
   display: flex;
   flex-direction: column;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
+  /* Android/iOS draw the webview under the system bars. */
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   background: var(--bg);
 }
 
@@ -38,6 +42,14 @@
 
 body[data-os='macos'] .titlebar {
   padding-left: 86px;
+}
+
+/* Mobile has no custom window chrome; hide it even before platform info loads. */
+body[data-os='android'] .titlebar,
+body[data-os='android'] .menubar,
+body[data-os='ios'] .titlebar,
+body[data-os='ios'] .menubar {
+  display: none;
 }
 
 .titlebar__brand {
@@ -276,11 +288,175 @@ body[data-os='macos'] .titlebar {
 
 .rail__foot {
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 
 .rail__version {
   font-size: 10px;
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
+}
+
+.rail__btn--menu {
+  border-color: var(--line);
+}
+
+.rail--mobile {
+  width: 48px;
+  padding: 8px 0 10px;
+}
+
+.rail--mobile .rail__btn {
+  width: 36px;
+  height: 36px;
+}
+
+/* ---------- Side menu drawer ---------- */
+
+.sidemenu {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+}
+
+.sidemenu__backdrop {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  background: rgba(8, 7, 6, 0.5);
+  backdrop-filter: blur(2px);
+}
+
+.sidemenu__panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(320px, 86vw);
+  max-height: 100dvh;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--line-strong);
+  box-shadow: var(--shadow);
+  animation: sidemenu-in 0.16s ease-out;
+}
+
+@keyframes sidemenu-in {
+  from {
+    transform: translateX(-14px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+.sidemenu__head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 14px 14px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sidemenu__title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.sidemenu__close {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.sidemenu__close:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.sidemenu__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 8px 16px;
+}
+
+.sidemenu__section {
+  margin: 14px 8px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.sidemenu__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sidemenu__item:hover {
+  background: var(--panel-2);
+}
+
+.sidemenu__item.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sidemenu__item--danger {
+  color: var(--danger);
+}
+
+.sidemenu__item kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: var(--font-ui);
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+.sidemenu__check {
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.sidemenu__foot {
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+@media (max-width: 760px) {
+  .rail__version {
+    display: none;
+  }
 }

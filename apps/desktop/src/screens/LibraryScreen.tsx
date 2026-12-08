@@ -14,6 +14,7 @@ interface LibraryScreenProps {
   onImport: () => void
   onDeleteCampaign: (campaign: CampaignSummary) => void
   onDeleteBook: (book: BookSummary) => void
+  onProfileBook: (book: BookSummary) => void
   busy: string | null
   ready: boolean
 }
@@ -33,6 +34,7 @@ export function LibraryScreen({
   onImport,
   onDeleteCampaign,
   onDeleteBook,
+  onProfileBook,
   busy,
   ready,
 }: LibraryScreenProps) {
@@ -157,6 +159,11 @@ export function LibraryScreen({
                       </span>
                       <span className="campaign__badge">{book.format}</span>
                       {progress !== null ? <span className="campaign__demo">{progress}%</span> : null}
+                      {book.hasProfile ? (
+                        <span className="campaign__profile" title={t('library.profileExists')}>
+                          {t('library.profileBadge')}
+                        </span>
+                      ) : null}
                     </div>
                     <div className="campaign__body">
                       <h2 className="campaign__title">{book.title}</h2>
@@ -169,6 +176,16 @@ export function LibraryScreen({
                         <span aria-hidden="true">→</span>
                       </span>
                     </div>
+                  </button>
+                  <button
+                    type="button"
+                    className="card-delete card-action--profile"
+                    title={t('library.profileAction')}
+                    aria-label={t('library.profileAction')}
+                    disabled={busy !== null}
+                    onClick={() => onProfileBook(book)}
+                  >
+                    <Icon name="spark" size={13} />
                   </button>
                   <button
                     type="button"

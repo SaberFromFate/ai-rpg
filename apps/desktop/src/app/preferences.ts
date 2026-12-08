@@ -9,6 +9,12 @@ export interface Preferences {
   proseSize: number
   /** Narration column width in ch. */
   measure: number
+  /** Start the window in full screen. Off by default: phones have system bars. */
+  fullscreen: boolean
+  /** Start the game's right-hand panel collapsed on narrow screens. */
+  autoHideSidebar: boolean
+  /** Send newly imported books to the model for a world/character profile. */
+  autoProfileOnImport: boolean
 }
 
 export const PROSE_SIZE_MIN = 15
@@ -23,6 +29,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   theme: 'dark',
   proseSize: 18,
   measure: 68,
+  fullscreen: false,
+  autoHideSidebar: true,
+  autoProfileOnImport: false,
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -48,6 +57,16 @@ export function loadPreferences(): Preferences {
         typeof parsed.measure === 'number'
           ? clamp(Math.round(parsed.measure), MEASURE_MIN, MEASURE_MAX)
           : DEFAULT_PREFERENCES.measure,
+      fullscreen:
+        typeof parsed.fullscreen === 'boolean' ? parsed.fullscreen : DEFAULT_PREFERENCES.fullscreen,
+      autoHideSidebar:
+        typeof parsed.autoHideSidebar === 'boolean'
+          ? parsed.autoHideSidebar
+          : DEFAULT_PREFERENCES.autoHideSidebar,
+      autoProfileOnImport:
+        typeof parsed.autoProfileOnImport === 'boolean'
+          ? parsed.autoProfileOnImport
+          : DEFAULT_PREFERENCES.autoProfileOnImport,
     }
   } catch {
     return DEFAULT_PREFERENCES

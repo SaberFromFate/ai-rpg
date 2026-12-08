@@ -2,6 +2,7 @@
 //! file inside the app data directory. WAL mode + `user_version` migrations
 //! keep writes crash-safe and make future schema changes explicit.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,7 +14,7 @@ use tauri::{AppHandle, Manager, State};
 
 pub struct Db(pub Mutex<Connection>);
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -72,6 +73,9 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     }
     if version < 3 {
         migrate_v3(connection)?;
+    }
+    if version < 4 {
+        migrate_v4(connection)?;
     }
     Ok(())
 }
@@ -173,6 +177,22 @@ fn migrate_v3(connection: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// A book can optionally be sent to the model once to extract its world,
+/// characters and tone. Campaigns also remember which book character the
+/// player replaced with their own hero.
+fn migrate_v4(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "BEGIN;
+             ALTER TABLE books ADD COLUMN profile_json TEXT;
+             ALTER TABLE campaigns ADD COLUMN cast_json TEXT NOT NULL DEFAULT '[]';
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /* ----------------------------- models ----------------------------- */
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +215,46 @@ impl Default for ToolModules {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BookCharacter {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BookProfile {
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub world: String,
+    #[serde(default)]
+    pub tone: String,
+    #[serde(default)]
+    pub rules: String,
+    #[serde(default)]
+    pub characters: Vec<BookCharacter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CastMember {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub description: String,
+    /// Book hero this player character replaces; empty when playing the hero.
+    #[serde(default)]
+    pub replaces: String,
+    #[serde(default)]
+    pub player: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookSummary {
@@ -208,6 +268,8 @@ pub struct BookSummary {
     pub added_at: i64,
     pub progress_chapter: Option<i64>,
     pub progress_scroll: Option<f64>,
+    /// A model-generated profile exists and can guide plot/universe campaigns.
+    pub has_profile: bool,
 }
 
 #[derive(Serialize)]
@@ -244,6 +306,9 @@ pub struct BookScene {
     pub title: String,
     pub before: String,
     pub fragment: String,
+    /// Canon ahead of the current beat. The model knows it to steer the plot,
+    /// while the interface never shows it to the player.
+    pub future: String,
     pub cursor: i64,
     pub next_cursor: i64,
     pub chars: i64,
@@ -265,6 +330,8 @@ pub struct CampaignSummary {
     /// Character offset inside the current chapter that the story has reached.
     pub book_cursor: i64,
     pub modules: ToolModules,
+    /// Player character and the book hero they replace.
+    pub cast: Vec<CastMember>,
     pub turns: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -312,6 +379,8 @@ pub struct NewCampaign {
     pub choices: Value,
     #[serde(default)]
     pub modules: ToolModules,
+    #[serde(default)]
+    pub cast: Vec<CastMember>,
 }
 
 /* ----------------------------- rows ----------------------------- */
@@ -328,6 +397,7 @@ fn book_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookSummary> {
         added_at: row.get("added_at")?,
         progress_chapter: row.get("progress_chapter").unwrap_or(None),
         progress_scroll: row.get("progress_scroll").unwrap_or(None),
+        has_profile: row.get("has_profile").unwrap_or(false),
     })
 }
 
@@ -347,6 +417,11 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
             .ok()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default(),
+        cast: row
+            .get::<_, String>("cast_json")
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
         turns: row.get("turn_count").unwrap_or(0),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -354,11 +429,12 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
 }
 
 const BOOK_SELECT: &str = "SELECT b.id, b.title, b.author, b.format, b.chapter_count, b.words, b.chars,
-        b.added_at, p.chapter AS progress_chapter, p.scroll AS progress_scroll
+        b.added_at, p.chapter AS progress_chapter, p.scroll AS progress_scroll,
+        (b.profile_json IS NOT NULL) AS has_profile
    FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id";
 
 const CAMPAIGN_SELECT: &str = "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
-        c.chapter, c.book_mode, c.book_cursor, c.modules_json, c.created_at, c.updated_at,
+        c.chapter, c.book_mode, c.book_cursor, c.modules_json, c.cast_json, c.created_at, c.updated_at,
         (SELECT COUNT(*) FROM turns t WHERE t.campaign_id = c.id) AS turn_count
    FROM campaigns c LEFT JOIN books b ON b.id = c.book_id";
 
@@ -532,6 +608,7 @@ pub fn book_scene(
     cursor: i64,
     back: i64,
     ahead: i64,
+    plot_ahead: Option<i64>,
 ) -> Result<BookScene, String> {
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
     let chapters: i64 = connection
@@ -551,8 +628,8 @@ pub fn book_scene(
         )
         .map_err(|error| format!("Глава не найдена: {error}"))?;
 
-    let (before, fragment, next_cursor, total, chapter_end) =
-        scene_slice(&body, cursor, back, ahead);
+    let (before, fragment, future, next_cursor, total, chapter_end) =
+        scene_slice(&body, cursor, back, ahead, plot_ahead.unwrap_or(0));
 
     Ok(BookScene {
         chapter: clamped,
@@ -560,6 +637,7 @@ pub fn book_scene(
         title,
         before,
         fragment,
+        future,
         cursor: cursor.clamp(0, total),
         next_cursor,
         chars: total,
@@ -567,9 +645,15 @@ pub fn book_scene(
     })
 }
 
-/// Pure canon slicer: played text, the next beat, and how far the cursor moves.
-/// Never returns text past the next beat.
-fn scene_slice(body: &str, cursor: i64, back: i64, ahead: i64) -> (String, String, i64, i64, bool) {
+/// Pure canon slicer: played text, the next beat, the canon after it, and how
+/// far the cursor moves. `future` is for the model only; the UI never renders it.
+fn scene_slice(
+    body: &str,
+    cursor: i64,
+    back: i64,
+    ahead: i64,
+    plot_ahead: i64,
+) -> (String, String, String, i64, i64, bool) {
     let chars: Vec<char> = body.chars().collect();
     let total = chars.len() as i64;
     let cursor = cursor.clamp(0, total);
@@ -596,9 +680,14 @@ fn scene_slice(body: &str, cursor: i64, back: i64, ahead: i64) -> (String, Strin
     let fragment_empty = fragment.is_empty();
     let next_cursor = cursor + fragment.chars().count() as i64;
 
+    let future_start = (next_cursor as usize).min(chars.len());
+    let future_end = (future_start + plot_ahead.max(0) as usize).min(chars.len());
+    let future: String = chars[future_start..future_end].iter().collect();
+
     (
         before,
         fragment,
+        future,
         next_cursor,
         total,
         chapter_end && fragment_empty,
@@ -742,6 +831,172 @@ pub fn book_progress(
 }
 
 #[tauri::command]
+pub fn book_profile_get(db: State<'_, Db>, book_id: String) -> Result<Option<BookProfile>, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT profile_json FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+#[tauri::command]
+pub fn book_profile_set(
+    db: State<'_, Db>,
+    book_id: String,
+    profile: BookProfile,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute(
+            "UPDATE books SET profile_json = ?2 WHERE id = ?1",
+            params![
+                book_id,
+                serde_json::to_string(&profile).map_err(|error| error.to_string())?
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn book_profile_delete(db: State<'_, Db>, book_id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute(
+            "UPDATE books SET profile_json = NULL WHERE id = ?1",
+            params![book_id],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn all_book_text(connection: &Connection, book_id: &str) -> Result<String, String> {
+    let mut statement = connection
+        .prepare("SELECT body FROM book_chapters WHERE book_id = ?1 ORDER BY idx")
+        .map_err(|error| error.to_string())?;
+    let chapters = statement
+        .query_map(params![book_id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| error.to_string())?;
+    Ok(chapters.join("\n\n"))
+}
+
+fn is_name_stopword(word: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "the", "a", "an", "and", "or", "but", "if", "then", "when", "where", "who", "what",
+        "why", "how", "he", "she", "they", "we", "you", "i", "it", "his", "her", "their", "our",
+        "your", "my", "this", "that", "these", "those", "there", "here", "chapter", "part",
+        "book", "act", "scene", "mr", "mrs", "miss", "sir", "lord", "lady",
+        "он", "она", "они", "оно", "мы", "вы", "я", "ты", "но", "и", "а", "или", "если",
+        "когда", "где", "кто", "что", "как", "это", "тот", "эта", "эти", "там", "здесь",
+        "глава", "часть", "книга", "господин", "госпожа", "мистер", "миссис",
+    ];
+    WORDS.contains(&word)
+}
+
+/// Heuristic fallback: frequent capitalised names, used when the model profile
+/// has not been extracted yet. The UI lets the player type any other name.
+fn extract_characters(text: &str) -> Vec<BookCharacter> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut word = String::new();
+    let mut words: Vec<String> = Vec::new();
+
+    let flush_word = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+
+    for ch in text.chars() {
+        if ch.is_alphabetic() || ch == '\'' || ch == '-' {
+            word.push(ch);
+        } else {
+            flush_word(&mut word, &mut words);
+            if matches!(ch, '.' | '!' | '?' | '\n' | '\r' | ':' | ';' | '…' | '—' | '–' | '"' | '«' | '»' | '(' | ')') {
+                words.push(String::new());
+            }
+        }
+    }
+    flush_word(&mut word, &mut words);
+
+    let mut sequence: Vec<String> = Vec::new();
+    let flush_sequence = |sequence: &mut Vec<String>, counts: &mut HashMap<String, usize>| {
+        if !sequence.is_empty() {
+            let key = sequence.join(" ");
+            if key.chars().count() <= 48 {
+                *counts.entry(key).or_insert(0) += 1;
+            }
+            sequence.clear();
+        }
+    };
+
+    for token in words {
+        if token.is_empty() {
+            flush_sequence(&mut sequence, &mut counts);
+            continue;
+        }
+        let lower = token.to_lowercase();
+        let uppercase = token
+            .chars()
+            .next()
+            .map(|ch| ch.is_uppercase())
+            .unwrap_or(false);
+        if !uppercase || is_name_stopword(&lower) || token.chars().count() < 2 {
+            flush_sequence(&mut sequence, &mut counts);
+            continue;
+        }
+        sequence.push(token);
+        if sequence.len() >= 3 {
+            flush_sequence(&mut sequence, &mut counts);
+        }
+    }
+    flush_sequence(&mut sequence, &mut counts);
+
+    let mut ranked: Vec<(String, usize)> = counts
+        .into_iter()
+        .filter(|(name, count)| *count >= 3 && name.chars().count() >= 3)
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .take(16)
+        .map(|(name, _)| BookCharacter {
+            name,
+            role: String::new(),
+            description: String::new(),
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn book_characters(db: State<'_, Db>, book_id: String) -> Result<Vec<BookCharacter>, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let profile: Option<String> = connection
+        .query_row(
+            "SELECT profile_json FROM books WHERE id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    if let Some(profile) = profile.and_then(|json| serde_json::from_str::<BookProfile>(&json).ok()) {
+        if !profile.characters.is_empty() {
+            return Ok(profile.characters);
+        }
+    }
+    let text = all_book_text(&connection, &book_id)?;
+    Ok(extract_characters(&text))
+}
+
+#[tauri::command]
 pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<CampaignSummary, String> {
     if input.title.trim().is_empty() {
         return Err("Название кампании не может быть пустым".to_string());
@@ -759,8 +1014,8 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
     let timestamp = now_ms();
     connection
         .execute(
-            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, state_json, choices_json, modules_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?10)",
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, state_json, choices_json, modules_json, cast_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?11, ?10, ?10)",
             params![
                 id,
                 input.title.trim(),
@@ -771,7 +1026,8 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
                 serde_json::to_string(&input.state).unwrap_or_else(|_| "{}".to_string()),
                 serde_json::to_string(&input.choices).unwrap_or_else(|_| "[]".to_string()),
                 serde_json::to_string(&input.modules).unwrap_or_else(|_| "{}".to_string()),
-                timestamp
+                timestamp,
+                serde_json::to_string(&input.cast).unwrap_or_else(|_| "[]".to_string())
             ],
         )
         .map_err(|error| error.to_string())?;
@@ -1014,29 +1270,49 @@ mod tests {
             "Второй фрагмент ".repeat(60),
             "РАЗВЯЗКА, которую знать рано ".repeat(60)
         );
-        let (before, fragment, next, _total, end) = scene_slice(&chapter, 0, 400, 900);
+        let (before, fragment, _future, next, _total, end) =
+            scene_slice(&chapter, 0, 400, 900, 0);
         assert!(before.is_empty());
         assert!(fragment.chars().count() <= 900);
         assert!(!fragment.contains("РАЗВЯЗКА"));
         assert!(!end);
         assert!(next > 0);
 
-        let (played, next_fragment, next2, _total, _end) = scene_slice(&chapter, next, 400, 900);
+        let (played, next_fragment, _future, next2, _total, _end) =
+            scene_slice(&chapter, next, 400, 900, 0);
         assert!(!played.is_empty(), "played text gives continuity");
         assert!(next2 > next);
         assert!(!next_fragment.contains("РАЗВЯЗКА"));
     }
 
     #[test]
+    fn future_is_separate_from_the_playable_beat() {
+        let chapter = format!(
+            "{}\n\n{}\n\n{}",
+            "Начало сцены. ".repeat(80),
+            "Середина сцены. ".repeat(80),
+            "Будущая развязка. ".repeat(80)
+        );
+        let (_before, fragment, future, _next, _total, _end) =
+            scene_slice(&chapter, 0, 0, 400, 10_000);
+        assert!(!fragment.is_empty());
+        assert!(!future.is_empty());
+        assert!(future.contains("Будущая развязка"));
+        assert!(!fragment.contains("Будущая развязка"));
+    }
+
+    #[test]
     fn canon_slice_reports_the_end_of_a_chapter() {
         let chapter = "Короткая глава.";
-        let (_before, fragment, next, total, end) = scene_slice(chapter, 0, 100, 1000);
+        let (_before, fragment, _future, next, total, end) =
+            scene_slice(chapter, 0, 100, 1000, 0);
         assert_eq!(fragment, chapter);
         assert_eq!(next, total);
         // The beat itself is still playable; the end is reported once consumed.
         assert!(!end);
 
-        let (_before, fragment, next, total, end) = scene_slice(chapter, total, 100, 1000);
+        let (_before, fragment, _future, next, total, end) =
+            scene_slice(chapter, total, 100, 1000, 0);
         assert!(fragment.is_empty());
         assert_eq!(next, total);
         assert!(end);

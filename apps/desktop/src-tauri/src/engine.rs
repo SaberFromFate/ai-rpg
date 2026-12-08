@@ -80,6 +80,11 @@ pub struct ModelSuggestion {
     /// True when the model comfortably fits RAM or VRAM.
     pub fits: bool,
     pub recommended: bool,
+    /// Mixture-of-experts model: only a few experts are active per token, so
+    /// the inactive experts can stay in RAM while active layers use the GPU.
+    pub moe: bool,
+    /// Active parameters per token for MoE models ("3B"), otherwise empty.
+    pub active: String,
 }
 
 #[derive(Serialize)]
@@ -151,8 +156,20 @@ fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Spawns a helper process without flashing a console window on Windows.
+fn hidden_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let output = hidden_command(program).args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -276,8 +293,9 @@ fn fallback_gpus() -> Vec<GpuInfo> {
     Vec::new()
 }
 
-#[tauri::command]
-pub fn hardware_info() -> HardwareInfo {
+/// Hardware probing shells out to `nvidia-smi` / PowerShell / lspci, so it must
+/// never run on the UI thread: a blocked main thread freezes the whole window.
+fn probe_hardware() -> HardwareInfo {
     let mut system = sysinfo::System::new_all();
     system.refresh_all();
     let cpu = system
@@ -303,6 +321,13 @@ pub fn hardware_info() -> HardwareInfo {
         gpus,
         total_vram_gb,
     }
+}
+
+#[tauri::command]
+pub async fn hardware_info() -> Result<HardwareInfo, String> {
+    tauri::async_runtime::spawn_blocking(probe_hardware)
+        .await
+        .map_err(|error| format!("Проверка железа: {error}"))
 }
 
 async fn download(
@@ -456,7 +481,7 @@ struct GitHubRelease {
 }
 
 async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
-    let suffix = asset_suffix(!hardware_info().gpus.is_empty());
+    let suffix = asset_suffix(!probe_hardware().gpus.is_empty());
     if suffix.is_empty() {
         return Err("Для этой платформы нет готовой сборки llama.cpp".to_string());
     }
@@ -509,7 +534,7 @@ fn install_ik(app: &AppHandle) -> Result<EngineInfo, String> {
     let runtime = runtime_dir(app)?;
     let source = runtime.join("ik_llama.cpp");
     if !source.exists() {
-        let status = Command::new("git")
+        let status = hidden_command("git")
             .args([
                 "clone",
                 "--depth",
@@ -524,7 +549,7 @@ fn install_ik(app: &AppHandle) -> Result<EngineInfo, String> {
         }
     }
 
-    let configure = Command::new("cmake")
+    let configure = hidden_command("cmake")
         .current_dir(&source)
         .args(["-B", "build", "-DCMAKE_BUILD_TYPE=Release"])
         .status()
@@ -532,7 +557,7 @@ fn install_ik(app: &AppHandle) -> Result<EngineInfo, String> {
     if !configure.success() {
         return Err("cmake не смог настроить сборку ik_llama.cpp".to_string());
     }
-    let build = Command::new("cmake")
+    let build = hidden_command("cmake")
         .current_dir(&source)
         .args(["--build", "build", "--config", "Release", "-j"])
         .status()
@@ -552,13 +577,17 @@ fn install_ik(app: &AppHandle) -> Result<EngineInfo, String> {
     })
 }
 
-fn engine_server(app: &AppHandle, engine: &str) -> Option<PathBuf> {
+fn engine_root(app: &AppHandle, engine: &str) -> Option<PathBuf> {
     let runtime = runtime_dir(app).ok()?;
-    let root = if engine == "ik" {
+    Some(if engine == "ik" {
         runtime.join("ik_llama.cpp")
     } else {
         runtime.join("llama.cpp")
-    };
+    })
+}
+
+fn engine_server(app: &AppHandle, engine: &str) -> Option<PathBuf> {
+    let root = engine_root(app, engine)?;
     find_file(&root, &exe("llama-server"))
 }
 
@@ -593,11 +622,49 @@ pub fn engine_info(app: AppHandle, state: State<'_, EngineState>, engine: String
     }
 }
 
+/// Removes an installed runtime, stopping its server first. Model files and
+/// campaigns are untouched.
 #[tauri::command]
-pub fn model_catalog() -> Vec<ModelSuggestion> {
-    let hardware = hardware_info();
-    let capacity = hardware.ram_gb.max(hardware.total_vram_gb * 1.1);
-    let entries: Vec<(&str, &str, &str, &str, f64, &str, &str)> = vec![
+pub fn engine_delete(
+    app: AppHandle,
+    state: State<'_, EngineState>,
+    engine: String,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.0.lock() {
+        if guard
+            .as_ref()
+            .map(|handle| handle.engine == engine)
+            .unwrap_or(false)
+        {
+            if let Some(mut running) = guard.take() {
+                let _ = running.child.kill();
+                let _ = running.child.wait();
+            }
+        }
+    }
+    if let Some(root) = engine_root(&app, &engine) {
+        if root.exists() {
+            std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn model_catalog() -> Result<Vec<ModelSuggestion>, String> {
+    tauri::async_runtime::spawn_blocking(build_catalog)
+        .await
+        .map_err(|error| format!("Подбор моделей: {error}"))
+}
+
+fn build_catalog() -> Vec<ModelSuggestion> {
+    let hardware = probe_hardware();
+    // Dense models must fit into one memory pool. MoE models are different:
+    // inactive experts can live in system RAM while active layers sit on the
+    // GPU, so their budget is RAM + VRAM.
+    let dense_capacity = hardware.ram_gb.max(hardware.total_vram_gb * 1.1);
+    let moe_capacity = (hardware.ram_gb + hardware.total_vram_gb * 0.9).max(dense_capacity);
+    let entries: Vec<(&str, &str, &str, &str, f64, &str, &str, bool, &str)> = vec![
         (
             "qwen2.5-1.5b",
             "Qwen2.5 1.5B Instruct",
@@ -606,6 +673,8 @@ pub fn model_catalog() -> Vec<ModelSuggestion> {
             1.1,
             "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
             "Самый лёгкий вариант: быстро даже на CPU, но сюжет проще.",
+            false,
+            "",
         ),
         (
             "qwen2.5-3b",
@@ -615,15 +684,19 @@ pub fn model_catalog() -> Vec<ModelSuggestion> {
             2.0,
             "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
             "Компромисс для слабых машин и ноутбуков.",
+            false,
+            "",
         ),
         (
             "qwen2.5-7b",
             "Qwen2.5 7B Instruct",
             "7B",
             "Q4_K_M",
-            4.7,
-            "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/resolve/main/qwen2.5-7b-instruct-q4_k_m.gguf",
+            4.4,
+            "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
             "Хороший баланс качества и скорости; нужен GPU или много RAM.",
+            false,
+            "",
         ),
         (
             "qwen3-8b",
@@ -633,15 +706,19 @@ pub fn model_catalog() -> Vec<ModelSuggestion> {
             5.1,
             "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
             "Сильнее в диалогах и инструментах, но любит рассуждения — выключи Reasoning.",
+            false,
+            "",
         ),
         (
             "llama31-8b",
             "Llama 3.1 8B Instruct",
             "8B",
             "Q4_K_M",
-            4.9,
+            4.6,
             "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/main/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
             "Ровная английская проза; русский слабее Qwen.",
+            false,
+            "",
         ),
         (
             "mistral-nemo-12b",
@@ -651,38 +728,91 @@ pub fn model_catalog() -> Vec<ModelSuggestion> {
             7.1,
             "https://huggingface.co/bartowski/Mistral-Nemo-Instruct-2407-GGUF/resolve/main/Mistral-Nemo-Instruct-2407-Q4_K_M.gguf",
             "Богаче язык, требует 8+ ГБ видеопамяти.",
+            false,
+            "",
         ),
         (
             "qwen2.5-14b",
             "Qwen2.5 14B Instruct",
             "14B",
             "Q4_K_M",
-            9.0,
-            "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct-GGUF/resolve/main/qwen2.5-14b-instruct-q4_k_m.gguf",
+            8.4,
+            "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-Q4_K_M.gguf",
             "Заметно лучше держит длинную историю; нужна мощная видеокарта.",
+            false,
+            "",
+        ),
+        (
+            "qwen1.5-moe-2.7b",
+            "Qwen1.5 MoE A2.7B Chat",
+            "14B",
+            "Q4_K_M",
+            8.8,
+            "https://huggingface.co/RichardErkhov/Qwen_-_Qwen1.5-MoE-A2.7B-Chat-gguf/resolve/main/Qwen1.5-MoE-A2.7B-Chat.Q4_K_M.gguf",
+            "MoE: 14B параметров, но всего 2.7B активны — быстро на слабой машине.",
+            true,
+            "2.7B",
+        ),
+        (
+            "deepseek-v2-lite",
+            "DeepSeek V2 Lite Chat",
+            "16B",
+            "Q4_K_M",
+            9.7,
+            "https://huggingface.co/mradermacher/DeepSeek-V2-Lite-Chat-GGUF/resolve/main/DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+            "MoE: 2.4B активных параметров, хороший русский; эксперты можно держать в RAM.",
+            true,
+            "2.4B",
+        ),
+        (
+            "qwen3-30b-a3b",
+            "Qwen3 30B A3B",
+            "30B",
+            "Q4_K_M",
+            17.3,
+            "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
+            "MoE: 3B активных параметров. Сильная модель для 16+ ГБ RAM/VRAM; выключи Reasoning.",
+            true,
+            "3B",
+        ),
+        (
+            "mixtral-8x7b",
+            "Mixtral 8x7B Instruct",
+            "47B",
+            "Q4_K_M",
+            24.6,
+            "https://huggingface.co/TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF/resolve/main/mixtral-8x7b-instruct-v0.1.Q4_K_M.gguf",
+            "MoE: 47B параметров при 13B активных. Нужно много RAM; часть экспертов уйдёт в память.",
+            true,
+            "13B",
         ),
     ];
 
     let mut best: Option<&str> = None;
-    for (id, _, _, _, size, _, _) in &entries {
-        if *size + 1.5 <= capacity {
+    for (id, _, _, _, size, _, _, moe, _) in &entries {
+        let capacity = if *moe { moe_capacity } else { dense_capacity };
+        if !*moe && *size + 1.5 <= capacity {
             best = Some(id);
         }
     }
 
     entries
         .into_iter()
-        .map(|(id, name, params, quant, size_gb, url, note)| ModelSuggestion {
-            id: id.to_string(),
-            name: name.to_string(),
-            params: params.to_string(),
-            quant: quant.to_string(),
-            size_gb,
-            url: url.to_string(),
-            note: note.to_string(),
-            fits: size_gb + 1.5 <= capacity,
-            recommended: best == Some(id),
-        })
+        .map(
+            |(id, name, params, quant, size_gb, url, note, moe, active)| ModelSuggestion {
+                id: id.to_string(),
+                name: name.to_string(),
+                params: params.to_string(),
+                quant: quant.to_string(),
+                size_gb,
+                url: url.to_string(),
+                note: note.to_string(),
+                fits: size_gb + 1.5 <= if moe { moe_capacity } else { dense_capacity },
+                recommended: best == Some(id),
+                moe,
+                active: active.to_string(),
+            },
+        )
         .collect()
 }
 

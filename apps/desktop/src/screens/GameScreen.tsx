@@ -13,11 +13,15 @@ import {
 } from '@airpg/core'
 import {
   appendTurn,
+  bookChapter,
+  bookProfile,
   bookScene,
   campaignDetail,
   saveCampaign,
+  type BookProfile,
   type BookScene,
   type CampaignDetail,
+  type CastMember,
   type TurnRecord,
 } from '../lib/library'
 import { activeProvider, runScene } from '../lib/engine'
@@ -27,6 +31,7 @@ interface GameScreenProps {
   t: Translate
   campaignId: string
   locale: 'ru' | 'en'
+  autoHideSidebar: boolean
   onBack: () => void
   onNeedSettings: () => void
 }
@@ -176,7 +181,20 @@ function QuestList({ quests }: { quests: QuestState[] }) {
   )
 }
 
-export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: GameScreenProps) {
+function castBrief(cast: CastMember[]): string {
+  const player = cast.find((entry) => entry.player) ?? cast[0]
+  if (!player) return ''
+  const lines = [
+    `ИГРОК: ${player.name}${player.role ? ` — ${player.role}` : ''}.`,
+    player.description ? `О персонаже: ${player.description}` : '',
+    player.replaces
+      ? `В каноне книги эту роль исполняет «${player.replaces}». Игрок заменяет этого героя: все события с «${player.replaces}» происходят с «${player.name}».`
+      : '',
+  ]
+  return lines.filter(Boolean).join('\n')
+}
+
+export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onNeedSettings }: GameScreenProps) {
   const [detail, setDetail] = useState<CampaignDetail | null>(null)
   const [state, setState] = useState<GameState | null>(null)
   const [modules, setModules] = useState<ToolModules>({ ...DEFAULT_MODULES })
@@ -188,6 +206,11 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [scene, setScene] = useState<BookScene | null>(null)
+  const [profile, setProfile] = useState<BookProfile | null>(null)
+  const [bookExcerpt, setBookExcerpt] = useState('')
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => !autoHideSidebar || (typeof window !== 'undefined' && window.innerWidth > 900),
+  )
   const feedRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -212,6 +235,31 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
   useEffect(() => {
     setProviders(loadProviders().filter((item) => item.baseUrl.trim() && item.model.trim()))
   }, [])
+
+  // The optional book profile and the opening pages are canon for both book
+  // modes: the plot mode also uses the full chapter fetched per turn.
+  useEffect(() => {
+    const bookId = detail?.campaign.bookId
+    if (!bookId) {
+      setProfile(null)
+      setBookExcerpt('')
+      return
+    }
+    let cancelled = false
+    void bookProfile(bookId)
+      .then((value) => {
+        if (!cancelled) setProfile(value)
+      })
+      .catch(() => undefined)
+    void bookChapter(bookId, 0)
+      .then((chapter) => {
+        if (!cancelled) setBookExcerpt(chapter.body.slice(0, 5000))
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [detail?.campaign.bookId])
 
   const loadScene = useCallback(
     (index: number, cursor: number) => {
@@ -294,24 +342,43 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
         let nextCursor: number | undefined
 
         if (detail?.campaign.mode === 'book' && detail.campaign.bookId) {
+          const world = detail.campaign.bookTitle ?? detail.campaign.title
+          const canon = profile
+            ? [
+                profile.summary ? `СЮЖЕТ КНИГИ: ${profile.summary}` : '',
+                profile.world ? `МИР И РЕАЛИИ: ${profile.world}` : '',
+                profile.tone ? `ТОН: ${profile.tone}` : '',
+                profile.rules ? `ПРАВИЛА МИРА: ${profile.rules}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n')
+            : bookExcerpt
+              ? `НАЧАЛО КНИГИ (канон):\n${bookExcerpt}`
+              : ''
+
           if (detail.campaign.bookMode === 'universe') {
-            const world = detail.campaign.bookTitle ?? detail.campaign.title
+            // Universe campaigns never replay the plot, but they must not
+            // invent facts that contradict the book's world.
             context = [
               detail.campaign.premise,
-              `Вселенная книги «${world}». Сюжет книги не разыгрывается и не пересказывается: ` +
-                'используй только её мир, тон, правила и реалии. Игрок свободно действует в этом мире.',
+              castBrief(detail.campaign.cast),
+              `Вселенная книги «${world}». Сюжет книги не разыгрывается и не пересказывается. ` +
+                'СТРОГО опирайся на канон ниже: мир, эпоху, места, правила, тон и реалии. ' +
+                'Не вводи факты, противоречащие канону; если чего-то нет в каноне, оставайся правдоподобным и не спорь с ним.',
+              canon,
             ]
               .filter(Boolean)
               .join('\n\n')
           } else {
-            // Only the next beat goes to the model. It never sees what happens
-            // later in the chapter, so it cannot spoil or skip ahead.
+            // The model is trusted with the rest of the chapter so it can steer
+            // the scene toward canon, but it must not reveal future events.
             const beat = await bookScene(
               detail.campaign.bookId,
               detail.campaign.chapter,
               detail.campaign.bookCursor,
               1600,
               1400,
+              24000,
             )
             if (!beat.fragment.trim()) {
               setError(t('game.chapterFinished'))
@@ -320,15 +387,27 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
             }
             context = [
               detail.campaign.premise,
+              castBrief(detail.campaign.cast),
+              canon,
+              `ТЫ ЗНАЕШЬ СЮЖЕТ ЭТОЙ ГЛАВЫ НАПЕРЁД. Игрок — нет. ` +
+                'Веди сцену к канону, но не пересказывай будущие события, не называй их и не намекай на них прямо. ' +
+                'Если игрок уходит в сторону, мягко возвращай историю к событиям книги.',
+              beat.future.trim()
+                ? `ДАЛЬШЕ В КНИГЕ (секрет для игрока, канон для тебя):\n${beat.future}`
+                : '',
               beat.before.trim()
                 ? `УЖЕ ПРОИЗОШЛО В КНИГЕ (для непрерывности, не пересказывай заново):\n${beat.before}`
                 : '',
-              `СЛЕДУЮЩИЙ ФРАГМЕНТ КНИГИ — разыграй именно эти события:\n${beat.fragment}`,
+              `СЕЙЧАС РАЗЫГРАЙ ИМЕННО ЭТОТ ФРАГМЕНТ, не забегая дальше:\n${beat.fragment}`,
             ]
               .filter(Boolean)
               .join('\n\n')
             nextCursor = beat.nextCursor
           }
+        } else {
+          context = [detail?.campaign.premise, castBrief(detail?.campaign.cast ?? [])]
+            .filter(Boolean)
+            .join('\n\n')
         }
 
         const result = await runScene({
@@ -420,7 +499,7 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
   const activeQuests = state.quests.filter((quest) => quest.status === 'active')
 
   return (
-    <div className="game">
+    <div className={['game', sidebarOpen ? 'is-sidebar-open' : ''].filter(Boolean).join(' ')}>
       <aside className="game__chapters">
         <button type="button" className="backlink" onClick={onBack}>
           <Icon name="back" size={15} />
@@ -638,6 +717,27 @@ export function GameScreen({ t, campaignId, locale, onBack, onNeedSettings }: Ga
           </div>
         </form>
       </section>
+
+      {sidebarOpen ? (
+        <button
+          type="button"
+          className="game__sidebarScrim"
+          aria-label={t('common.close')}
+          onClick={() => setSidebarOpen(false)}
+        />
+      ) : null}
+
+      <button
+        type="button"
+        className="game__sidebarHandle"
+        title={sidebarOpen ? t('sidebar.hide') : t('sidebar.show')}
+        aria-label={sidebarOpen ? t('sidebar.hide') : t('sidebar.show')}
+        aria-expanded={sidebarOpen}
+        onClick={() => setSidebarOpen((value) => !value)}
+      >
+        <Icon name={sidebarOpen ? 'back' : 'user'} size={16} />
+        <span>{t('sidebar.panel')}</span>
+      </button>
 
       <aside className="game__sidebar">
         <Panel title={t('sidebar.character')}>

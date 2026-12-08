@@ -15,10 +15,13 @@ import {
   deleteCampaign,
   librarySnapshot,
   pickAndImportBooks,
+  saveBookProfile,
   type BookSummary,
   type CampaignSummary,
   type Snapshot,
 } from './lib/library'
+import { activeProvider } from './lib/engine'
+import { extractBookProfile } from './lib/bookProfile'
 import { getPlatformInfo, openDevTools, setMenuLanguage, type PlatformInfo } from './lib/tauri'
 import { GameScreen } from './screens/GameScreen'
 import { LibraryScreen, type LibraryTab } from './screens/LibraryScreen'
@@ -29,16 +32,6 @@ const THEME_CYCLE: readonly Theme[] = ['dark', 'sepia', 'light']
 
 function nextTheme(theme: Theme): Theme {
   return THEME_CYCLE[(THEME_CYCLE.indexOf(theme) + 1) % THEME_CYCLE.length]
-}
-
-async function toggleFullscreen(): Promise<void> {
-  try {
-    const appWindow = getCurrentWindow()
-    const full = await appWindow.isFullscreen()
-    await appWindow.setFullscreen(!full)
-  } catch {
-    /* no window API — nothing to toggle */
-  }
 }
 
 async function quitApp(): Promise<void> {
@@ -79,6 +72,7 @@ export function App() {
 
   const t = useMemo(() => createTranslator(preferences.locale), [preferences.locale])
   const isMac = platform?.os === 'macos'
+  const isMobile = platform?.os === 'android' || platform?.os === 'ios'
 
   const reloadLibrary = useCallback(async () => {
     try {
@@ -95,6 +89,16 @@ export function App() {
     applyPreferences(preferences)
     savePreferences(preferences)
   }, [preferences])
+
+  useEffect(() => {
+    try {
+      void getCurrentWindow()
+        .setFullscreen(preferences.fullscreen)
+        .catch(() => undefined)
+    } catch {
+      /* no window API (browser preview) */
+    }
+  }, [preferences.fullscreen])
 
   useEffect(() => {
     void setMenuLanguage(preferences.locale)
@@ -132,9 +136,31 @@ export function App() {
     try {
       const { books, errors } = await pickAndImportBooks()
       if (books.length > 0) {
+        let profiled = 0
+        if (preferences.autoProfileOnImport) {
+          const provider = activeProvider()
+          if (provider) {
+            for (const book of books) {
+              try {
+                const profile = await extractBookProfile(book.id, provider, preferences.locale)
+                await saveBookProfile(book.id, profile)
+                profiled += 1
+                setToast(t('library.profilingOne', { title: book.title }))
+              } catch {
+                /* keep the book even when the profile pass fails */
+              }
+            }
+          } else {
+            setToast(t('library.profileNeedProvider'))
+          }
+        }
         await reloadLibrary()
         setLibraryTab('books')
-        setToast(t('library.imported', { count: books.length }))
+        setToast(
+          profiled > 0
+            ? t('library.importedProfiles', { books: books.length, profiles: profiled })
+            : t('library.imported', { count: books.length }),
+        )
       }
       if (errors.length > 0) {
         setToast(t('library.importFailed', { message: errors[0] }))
@@ -146,7 +172,30 @@ export function App() {
     } finally {
       setBusy(null)
     }
-  }, [busy, reloadLibrary, t])
+  }, [busy, preferences.autoProfileOnImport, preferences.locale, reloadLibrary, t])
+
+  const profileBook = useCallback(
+    async (book: BookSummary) => {
+      if (busy) return
+      const provider = activeProvider()
+      if (!provider) {
+        setToast(t('library.profileNeedProvider'))
+        return
+      }
+      setBusy(t('library.profiling'))
+      try {
+        const profile = await extractBookProfile(book.id, provider, preferences.locale)
+        await saveBookProfile(book.id, profile)
+        await reloadLibrary()
+        setToast(t('library.profileReady', { count: profile.characters.length }))
+      } catch (reason) {
+        setToast(reason instanceof Error ? reason.message : String(reason))
+      } finally {
+        setBusy(null)
+      }
+    },
+    [busy, preferences.locale, reloadLibrary, t],
+  )
 
   const openCampaign = useCallback((id: string) => {
     setActiveCampaign(id)
@@ -225,7 +274,7 @@ export function App() {
           update({ theme: 'sepia' })
           break
         case 'fullscreen':
-          void toggleFullscreen()
+          update({ fullscreen: !preferences.fullscreen })
           break
         case 'about':
           setSettingsTab('about')
@@ -259,7 +308,7 @@ export function App() {
           break
       }
     },
-    [importBooks, t, update],
+    [importBooks, preferences.fullscreen, t, update],
   )
 
   useEffect(() => {
@@ -368,12 +417,24 @@ export function App() {
 
   return (
     <div className="app">
-      <TitleBar t={t} isMac={isMac} subtitle={screen === 'game' ? activeCampaignTitle : undefined} />
+      {isMobile ? null : (
+        <TitleBar t={t} isMac={isMac} subtitle={screen === 'game' ? activeCampaignTitle : undefined} />
+      )}
 
-      {isMac ? null : <MenuBar t={t} theme={preferences.theme} onAction={handleMenuAction} />}
+      {isMac || isMobile ? null : (
+        <MenuBar t={t} theme={preferences.theme} onAction={handleMenuAction} />
+      )}
 
       <div className="app__body">
-        <SideRail t={t} screen={screen === 'reader' ? 'library' : screen} onNavigate={navigate} version={platform?.version ?? null} />
+        <SideRail
+          t={t}
+          screen={screen === 'reader' ? 'library' : screen}
+          onNavigate={navigate}
+          onAction={handleMenuAction}
+          theme={preferences.theme}
+          version={platform?.version ?? null}
+          mobile={isMobile}
+        />
 
         <main className="app__main">
           {screen === 'library' ? (
@@ -388,6 +449,7 @@ export function App() {
               onImport={() => void importBooks()}
               onDeleteCampaign={(campaign) => void removeCampaign(campaign)}
               onDeleteBook={(book) => void removeBook(book)}
+              onProfileBook={(book) => void profileBook(book)}
               busy={busy}
               ready={snapshotReady}
             />
@@ -402,6 +464,7 @@ export function App() {
               t={t}
               campaignId={activeCampaign}
               locale={preferences.locale}
+              autoHideSidebar={preferences.autoHideSidebar}
               onBack={() => {
                 setScreen('library')
                 void reloadLibrary()

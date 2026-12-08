@@ -54,19 +54,6 @@ function buildMenus(theme: Theme, isDev: boolean): MenuDefinition[] {
       ],
     },
     {
-      id: 'edit',
-      labelKey: 'menu.edit',
-      entries: [
-        { id: 'edit_undo', labelKey: 'menu.undo' },
-        { id: 'edit_redo', labelKey: 'menu.redo' },
-        { id: 'edit.sep1', separator: true },
-        { id: 'edit_cut', labelKey: 'menu.cut' },
-        { id: 'edit_copy', labelKey: 'menu.copy' },
-        { id: 'edit_paste', labelKey: 'menu.paste' },
-        { id: 'edit_select_all', labelKey: 'menu.selectAll' },
-      ],
-    },
-    {
       id: 'game',
       labelKey: 'menu.game',
       entries: [

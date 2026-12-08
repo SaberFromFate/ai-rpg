@@ -5,19 +5,12 @@ use tauri::{AppHandle, Wry};
 /// the interface language without restarting the app.
 struct Labels {
     file: &'static str,
-    edit: &'static str,
     game: &'static str,
     view: &'static str,
     help: &'static str,
     new_campaign: &'static str,
     import_book: &'static str,
     quit: &'static str,
-    undo: &'static str,
-    redo: &'static str,
-    cut: &'static str,
-    copy: &'static str,
-    paste: &'static str,
-    select_all: &'static str,
     save: &'static str,
     rewind: &'static str,
     proceed: &'static str,
@@ -35,19 +28,12 @@ fn labels(lang: &str) -> Labels {
     if lang == "en" {
         Labels {
             file: "File",
-            edit: "Edit",
             game: "Game",
             view: "View",
             help: "Help",
             new_campaign: "New campaign",
             import_book: "Import book",
             quit: "Quit",
-            undo: "Undo",
-            redo: "Redo",
-            cut: "Cut",
-            copy: "Copy",
-            paste: "Paste",
-            select_all: "Select all",
             save: "Save game",
             rewind: "Rewind turn",
             proceed: "Continue",
@@ -62,19 +48,12 @@ fn labels(lang: &str) -> Labels {
     } else {
         Labels {
             file: "Файл",
-            edit: "Правка",
             game: "Игра",
             view: "Вид",
             help: "Справка",
             new_campaign: "Новая кампания",
             import_book: "Импорт книги",
             quit: "Выход",
-            undo: "Отменить",
-            redo: "Повторить",
-            cut: "Вырезать",
-            copy: "Копировать",
-            paste: "Вставить",
-            select_all: "Выделить всё",
             save: "Сделать сейв",
             rewind: "Откатить ход",
             proceed: "Продолжить",
@@ -105,16 +84,6 @@ pub fn build(app: &AppHandle<Wry>, lang: &str) -> tauri::Result<Menu<Wry>> {
         )
         .separator()
         .item(&PredefinedMenuItem::quit(app, Some(l.quit))?)
-        .build()?;
-
-    let edit = SubmenuBuilder::new(app, l.edit)
-        .item(&PredefinedMenuItem::undo(app, Some(l.undo))?)
-        .item(&PredefinedMenuItem::redo(app, Some(l.redo))?)
-        .separator()
-        .item(&PredefinedMenuItem::cut(app, Some(l.cut))?)
-        .item(&PredefinedMenuItem::copy(app, Some(l.copy))?)
-        .item(&PredefinedMenuItem::paste(app, Some(l.paste))?)
-        .item(&PredefinedMenuItem::select_all(app, Some(l.select_all))?)
         .build()?;
 
     let game = SubmenuBuilder::new(app, l.game)
@@ -168,7 +137,6 @@ pub fn build(app: &AppHandle<Wry>, lang: &str) -> tauri::Result<Menu<Wry>> {
 
     MenuBuilder::new(app)
         .item(&file)
-        .item(&edit)
         .item(&game)
         .item(&view)
         .item(&help)

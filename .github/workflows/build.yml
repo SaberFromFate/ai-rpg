@@ -118,6 +118,12 @@ jobs:
           CI: 'true'
         run: npm run tauri --workspace @airpg/desktop -- android init --ci
 
+      # Initializing the Android project installs the default Tauri launcher
+      # icon. Regenerate mobile icons from the same source as Windows/Linux so
+      # the app looks identical on every platform.
+      - name: Generate Android launcher icons
+        run: npm run tauri --workspace @airpg/desktop -- icon src-tauri/icons/app-icon.png
+
       # Stable signing key: without it every CI run gets a different debug key
       # and a new APK cannot be installed over the previous build.
       - name: Configure Android signing

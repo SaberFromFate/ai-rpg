@@ -21,6 +21,9 @@ export type IconName =
   | 'spark'
   | 'back'
   | 'server'
+  | 'menu'
+  | 'refresh'
+  | 'trash'
 
 const PATHS: Record<IconName, ReactNode> = {
   library: (
@@ -109,6 +112,19 @@ const PATHS: Record<IconName, ReactNode> = {
       <circle cx="7.2" cy="7.5" r="0.9" />
       <circle cx="7.2" cy="16.5" r="0.9" />
       <path d="M11 7.5h6M11 16.5h6" />
+    </>
+  ),
+  menu: <path d="M4 7h16M4 12h16M4 17h16" />,
+  refresh: (
+    <>
+      <path d="M20 11a8 8 0 1 1-2.3-5.6" />
+      <path d="M20 4v7h-7" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4.5 7h15M9 7V5.2A1.2 1.2 0 0 1 10.2 4h3.6A1.2 1.2 0 0 1 15 5.2V7" />
+      <path d="M6.5 7l.9 12.2A1.8 1.8 0 0 0 9.2 21h5.6a1.8 1.8 0 0 0 1.8-1.8L17.5 7" />
     </>
   ),
 }

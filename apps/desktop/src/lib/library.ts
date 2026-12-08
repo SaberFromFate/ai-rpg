@@ -15,6 +15,29 @@ export interface BookSummary {
   addedAt: number
   progressChapter: number | null
   progressScroll: number | null
+  hasProfile: boolean
+}
+
+export interface BookCharacter {
+  name: string
+  role: string
+  description: string
+}
+
+export interface BookProfile {
+  summary: string
+  world: string
+  tone: string
+  rules: string
+  characters: BookCharacter[]
+}
+
+export interface CastMember {
+  name: string
+  role: string
+  description: string
+  replaces: string
+  player: boolean
 }
 
 export interface BookChapterMeta {
@@ -45,6 +68,8 @@ export interface BookScene {
   title: string
   before: string
   fragment: string
+  /** Canon after the current beat; for the model, never rendered in the UI. */
+  future: string
   cursor: number
   nextCursor: number
   chars: number
@@ -62,6 +87,7 @@ export interface CampaignSummary {
   bookMode: BookMode
   bookCursor: number
   modules: ToolModules
+  cast: CastMember[]
   turns: number
   createdAt: number
   updatedAt: number
@@ -99,6 +125,7 @@ export interface NewCampaignInput {
   state: GameState
   choices: Choice[]
   modules: ToolModules
+  cast: CastMember[]
 }
 
 const BOOK_FILTERS = [
@@ -132,8 +159,25 @@ export async function bookScene(
   cursor: number,
   back = 1400,
   ahead = 1400,
+  plotAhead = 0,
 ): Promise<BookScene> {
-  return invoke<BookScene>('book_scene', { bookId, chapter, cursor, back, ahead })
+  return invoke<BookScene>('book_scene', { bookId, chapter, cursor, back, ahead, plotAhead })
+}
+
+export async function bookProfile(bookId: string): Promise<BookProfile | null> {
+  return invoke<BookProfile | null>('book_profile_get', { bookId })
+}
+
+export async function saveBookProfile(bookId: string, profile: BookProfile): Promise<void> {
+  await invoke('book_profile_set', { bookId, profile })
+}
+
+export async function deleteBookProfile(bookId: string): Promise<void> {
+  await invoke('book_profile_delete', { bookId })
+}
+
+export async function bookCharacters(bookId: string): Promise<BookCharacter[]> {
+  return invoke<BookCharacter[]>('book_characters', { bookId })
 }
 
 /** Creates a virtual book from several sources, preserving their order. */

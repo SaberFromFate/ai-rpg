@@ -1,8 +1,8 @@
 {
   "name": "ai-rpg",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "AI RPG — desktop narrative role-playing game driven by a language model",
+  "description": "AI RPG — narrative role-playing game driven by a language model",
   "workspaces": [
     "apps/*",
     "packages/*"

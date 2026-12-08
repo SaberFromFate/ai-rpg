@@ -144,10 +144,12 @@
 /* ---------- Game ---------- */
 
 .game {
+  --sidebar-w: min(322px, 86vw);
+  position: relative;
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr) 322px;
+  grid-template-columns: 248px minmax(0, 1fr);
 }
 
 .game__chapters {
@@ -240,6 +242,7 @@
 }
 
 .game__stage {
+  grid-column: 2;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -387,6 +390,12 @@
 /* ---------- Game sidebar ---------- */
 
 .game__sidebar {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 12;
+  width: var(--sidebar-w);
   min-height: 0;
   overflow-y: auto;
   display: flex;
@@ -395,6 +404,84 @@
   padding: 18px 16px 26px;
   background: var(--bg-elev);
   border-left: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  transform: translateX(100%);
+  transition: transform 0.18s ease;
+}
+
+.game.is-sidebar-open .game__sidebar {
+  transform: none;
+}
+
+.game__sidebarScrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 11;
+  border: 0;
+  background: rgba(8, 7, 6, 0.42);
+}
+
+.game__sidebarHandle {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  z-index: 14;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 4px;
+  border: 1px solid var(--line-strong);
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition:
+    right 0.18s ease,
+    color 0.15s ease,
+    background 0.15s ease;
+}
+
+.game__sidebarHandle:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.game__sidebarHandle span {
+  writing-mode: vertical-rl;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.game.is-sidebar-open .game__sidebarHandle {
+  right: var(--sidebar-w);
+}
+
+/* A docked panel keeps the prose column from being covered on wide screens. */
+@media (min-width: 1280px) {
+  .game.is-sidebar-open {
+    grid-template-columns: 248px minmax(0, 1fr) var(--sidebar-w);
+  }
+
+  .game.is-sidebar-open .game__sidebar {
+    position: relative;
+    grid-column: 3;
+    box-shadow: none;
+  }
+
+  .game.is-sidebar-open .game__sidebarHandle {
+    right: var(--sidebar-w);
+  }
+}
+
+@media (max-width: 1279px) {
+  .game__sidebarScrim {
+    display: block;
+  }
 }
 
 .character {
@@ -508,7 +595,7 @@
 
 .settings__body {
   display: grid;
-  grid-template-columns: 190px minmax(0, 760px);
+  grid-template-columns: minmax(0, 190px) minmax(0, 760px);
   gap: 28px;
   align-items: start;
 }
@@ -800,6 +887,21 @@
   cursor: pointer;
 }
 
+.checkbox + .checkbox {
+  margin-top: 12px;
+}
+
+.checkbox + .hint {
+  margin-top: 4px;
+}
+
+.profile-box {
+  padding: 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 9px;
+  background: var(--panel);
+}
+
 .form__actions {
   display: flex;
   align-items: center;
@@ -896,36 +998,11 @@
 
 @media (max-width: 1180px) {
   .game {
-    grid-template-columns: 220px minmax(0, 1fr) 286px;
+    grid-template-columns: 220px minmax(0, 1fr);
   }
 }
 
-@media (max-width: 1060px) {
-  .game {
-    grid-template-columns: minmax(0, 1fr) 286px;
-  }
-
-  .game__chapters {
-    display: none;
-  }
-}
-
-/* Phones and small tablets: one column, tool sidebar moves below the prose. */
-@media (max-width: 760px) {
-  .game {
-    grid-template-columns: minmax(0, 1fr);
-    height: auto;
-    min-height: 100vh;
-  }
-
-  .game__sidebar {
-    display: none;
-  }
-
-  .game__stage {
-    min-height: 100vh;
-  }
-
+@media (max-width: 1040px) {
   .settings__body {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;
@@ -936,11 +1013,113 @@
     flex-direction: row;
     flex-wrap: wrap;
   }
+}
+
+@media (max-width: 1060px) {
+  .game {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .game__chapters {
+    display: none;
+  }
+
+  .game__stage {
+    grid-column: 1;
+  }
+}
+
+/* Phones and small tablets: one column, the tool panel is an overlay drawer. */
+@media (max-width: 760px) {
+  .screen {
+    padding: 18px 14px 28px;
+  }
+
+  .game {
+    grid-template-columns: minmax(0, 1fr);
+    width: 100%;
+  }
+
+  .game__stage {
+    grid-column: 1;
+    min-height: 0;
+  }
+
+  .narration {
+    padding: 18px 14px 26px;
+  }
+
+  .narration__inner {
+    max-width: none;
+  }
+
+  .narration .prose {
+    max-width: none;
+  }
+
+  .composer {
+    padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .composer__foot {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .composer__tools {
+    flex: 1 1 100%;
+  }
+
+  .composer__tools .select {
+    max-width: none;
+    flex: 1;
+  }
+
+  .composer__foot .btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .game__sidebarHandle span {
+    display: none;
+  }
+
+  .settings__body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .settings__nav {
+    position: static;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+
+  .settings__tab {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .settings__content {
+    min-width: 0;
+  }
 
   .screen__head {
     flex-direction: column;
-    align-items: flex-start;
+    align-items: stretch;
     gap: 12px;
+  }
+
+  .screen__actions {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .screen__actions .btn {
+    flex: 1 1 140px;
+    justify-content: center;
   }
 
   .engine-item,
@@ -949,7 +1128,61 @@
     align-items: stretch;
   }
 
+  .engine-item__actions {
+    justify-content: flex-end;
+  }
+
+  .engine-hardware__row {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .engine-hardware__row strong {
+    text-align: left;
+  }
+
   .field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .field__row {
+    flex-wrap: wrap;
+  }
+
+  .field__row .input {
+    flex: 1 1 100%;
+  }
+
+  .form__actions {
+    flex-wrap: wrap;
+  }
+
+  .form__spacer {
+    display: none;
+  }
+
+  .modal {
+    padding: 10px;
+  }
+
+  .modal__card {
+    max-height: calc(100dvh - 20px);
+  }
+
+  .mode-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Very narrow phones: settings tabs stay a single readable row. */
+@media (max-width: 420px) {
+  .settings__tab {
+    padding: 7px 8px;
+    font-size: 12px;
+  }
+
+  .module-grid,
+  .module-grid--compact {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -994,6 +1227,37 @@
   background: var(--danger);
   color: #fff;
   border-color: transparent;
+}
+
+.card-action--profile {
+  right: 38px;
+}
+
+.card-action--profile:hover {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* Touch screens have no hover: the card actions must stay visible. */
+@media (hover: none) {
+  .card-delete,
+  .card-wrap .card-delete {
+    opacity: 1;
+  }
+}
+
+.campaign__profile {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.42);
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  backdrop-filter: blur(6px);
 }
 
 .book-card .campaign__meta {
@@ -1322,6 +1586,14 @@
   color: var(--text-dim);
 }
 
+.engine-item__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
 .model-list {
   display: flex;
   flex-direction: column;
@@ -1369,6 +1641,20 @@
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.model-item__badge--moe {
+  background: var(--panel-3);
+  color: var(--text-dim);
+  border: 1px solid var(--line-strong);
+  text-transform: none;
+}
+
+.model-item__badge--local {
+  background: rgba(141, 176, 115, 0.16);
+  color: var(--ok);
+  border: 1px solid rgba(141, 176, 115, 0.35);
+  text-transform: none;
 }
 
 .model-item__meta {

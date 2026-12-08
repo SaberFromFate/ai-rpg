@@ -1,7 +1,7 @@
 [package]
 name = "ai-rpg"
-version = "0.2.0"
-description = "AI RPG — desktop narrative role-playing client"
+version = "0.3.0"
+description = "AI RPG — narrative role-playing client"
 authors = ["AI RPG"]
 edition = "2021"
 rust-version = "1.77"
