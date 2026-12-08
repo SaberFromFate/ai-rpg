@@ -1,5 +1,11 @@
 import { chat, loadSecret, type ChatMessage } from './tauri'
-import { bookChapter, bookDetail, type BookProfile } from './library'
+import {
+  bookChapter,
+  bookDetail,
+  type BookMode,
+  type BookProfile,
+  type CastMember,
+} from './library'
 import type { ProviderSettings } from './providers'
 
 function requestId(): string {
@@ -115,4 +121,143 @@ export async function extractBookProfile(
       .filter((entry) => entry.name.length > 0)
       .slice(0, 16),
   }
+}
+
+/** How strictly the model should reproduce the book at the given setting. */
+export function adherenceGuidance(
+  adherence: number,
+  locale: 'ru' | 'en',
+  mode: BookMode = 'plot',
+): string {
+  const value = Math.min(1, Math.max(0, adherence))
+  if (locale === 'en') {
+    if (mode === 'universe') {
+      if (value >= 0.75) return 'Stay strictly inside the book’s canon: places, rules, tone and characters must not contradict it.'
+      if (value >= 0.4) return 'Use the book’s world and rules as the default, allowing only small local inventions.'
+      return 'Use the book as loose inspiration: keep the genre and the familiar names, but you may expand the world.'
+    }
+    if (value >= 0.85) return 'Follow the book almost word for word: reproduce its events, order and characters, adding only the player’s choices.'
+    if (value >= 0.6) return 'Follow the book’s key events and order, allowing small detours between them.'
+    if (value >= 0.35) return 'Keep the main storyline, but let the player change how scenes unfold.'
+    return 'Treat the book as inspiration: keep the characters and the world, but the plot may go a different way.'
+  }
+  if (mode === 'universe') {
+    if (value >= 0.75) return 'Строго держись канона книги: места, правила, тон и персонажи не должны ему противоречить.'
+    if (value >= 0.4) return 'Считай мир и правила книги каноном, допуская лишь небольшие локальные дополнения.'
+    return 'Опирайся на книгу как на вдохновение: сохраняй жанр и знакомые имена, но можешь расширять мир.'
+  }
+  if (value >= 0.85) return 'Следуй книге почти дословно: воспроизводи её события, их порядок и героев, добавляя только действия игрока.'
+  if (value >= 0.6) return 'Следуй ключевым событиям книги и их порядку, допуская небольшие отклонения между ними.'
+  if (value >= 0.35) return 'Сохраняй основную линию книги, но позволяй игроку менять то, как разворачиваются сцены.'
+  return 'Считай книгу вдохновением: сохраняй героев и мир, но сюжет может пойти иначе.'
+}
+
+export interface OpeningRequest {
+  provider: ProviderSettings
+  locale: 'ru' | 'en'
+  title: string
+  premise: string
+  bookId: string | null
+  bookMode: BookMode
+  adherence: number
+  profile: BookProfile | null
+  cast: CastMember[]
+}
+
+/**
+ * Writes the first scene with the model instead of leaving the player on an
+ * empty page. Book campaigns pass the opening pages as canon; the model only
+ * narrates, it does not call tools here.
+ */
+export async function generateOpening(request: OpeningRequest): Promise<string> {
+  const russian = request.locale === 'ru'
+  const canon: string[] = []
+  if (request.bookId) {
+    try {
+      const chapter = await bookChapter(request.bookId, 0)
+      if (chapter.body.trim()) {
+        canon.push(`${russian ? 'НАЧАЛО КНИГИ' : 'BOOK OPENING'}:\n${chapter.body.slice(0, 9000)}`)
+      }
+    } catch {
+      /* the opening can be written from the profile alone */
+    }
+  }
+  if (request.profile) {
+    const profile = request.profile
+    canon.push(
+      [
+        profile.summary ? `${russian ? 'СЮЖЕТ' : 'PLOT'}: ${profile.summary}` : '',
+        profile.world ? `${russian ? 'МИР' : 'WORLD'}: ${profile.world}` : '',
+        profile.tone ? `${russian ? 'ТОН' : 'TONE'}: ${profile.tone}` : '',
+        profile.rules ? `${russian ? 'ПРАВИЛА' : 'RULES'}: ${profile.rules}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    )
+  }
+  const cast = request.cast
+    .map((member) => {
+      const replaced = member.replaces
+        ? russian
+          ? ` Заменяет героя «${member.replaces}».`
+          : ` Replaces “${member.replaces}”.`
+        : ''
+      const description = member.description ? ` ${member.description}` : ''
+      return `${member.name}${member.role ? ` — ${member.role}` : ''}.${description}${replaced}`
+    })
+    .join('\n')
+
+  const system = russian
+    ? [
+        'Ты ведущий литературной ролевой игры. Напиши начальную сцену кампании.',
+        'Пиши во втором лице («ты»), в настоящем времени, 2–4 абзаца. Не задавай вопросов и не предлагай вариантов действий.',
+        request.bookId
+          ? request.bookMode === 'plot'
+            ? 'Начни историю с самого начала книги, но не пересказывай текст дословно: преврати его в живую сцену.'
+            : 'Придумай новую сцену в мире книги; сюжет книги не разыгрывай.'
+          : 'Придумай яркое начало по завязке кампании.',
+        adherenceGuidance(request.adherence, 'ru', request.bookMode),
+        'Не раскрывай будущие события книги и не выдумывай фактов, противоречащих канону.',
+      ].join('\n')
+    : [
+        'You are the host of a literary role-playing game. Write the campaign’s opening scene.',
+        'Write in the second person (“you”), present tense, 2–4 paragraphs. Do not ask questions and do not offer choices.',
+        request.bookId
+          ? request.bookMode === 'plot'
+            ? 'Start at the very beginning of the book, but do not retell it verbatim: turn it into a living scene.'
+            : 'Invent a new scene inside the book’s world; do not replay the book’s plot.'
+          : 'Invent a vivid opening from the campaign premise.',
+        adherenceGuidance(request.adherence, 'en', request.bookMode),
+        'Do not reveal future events and do not invent facts that contradict the canon.',
+      ].join('\n')
+
+  const parts = [
+    `${russian ? 'КАМПАНИЯ' : 'CAMPAIGN'}: ${request.title}`,
+    request.premise ? `${russian ? 'ЗАВЯЗКА' : 'PREMISE'}: ${request.premise}` : '',
+    cast ? `${russian ? 'ПЕРСОНАЖИ' : 'CHARACTERS'}:\n${cast}` : '',
+    ...canon,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+
+  const key = await loadSecret(request.provider.id)
+  const messages: ChatMessage[] = [
+    { role: 'system', content: system },
+    { role: 'user', content: parts },
+  ]
+  const outcome = await chat(
+    requestId(),
+    {
+      baseUrl: request.provider.baseUrl,
+      apiKey: key,
+      model: request.provider.model,
+      temperature: 0.85,
+      maxTokens: Math.min(request.provider.maxTokens || 1200, 1400),
+      disableThinking: request.provider.disableThinking,
+    },
+    messages,
+  )
+  const text = outcome.text.trim()
+  if (!text) throw new Error(russian ? 'Модель вернула пустое начало.' : 'The model returned an empty opening.')
+  return text
 }

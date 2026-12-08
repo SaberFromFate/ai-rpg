@@ -86,6 +86,10 @@ export interface CampaignSummary {
   chapter: number
   bookMode: BookMode
   bookCursor: number
+  /** 0..1: how strictly a plot campaign follows the book. */
+  bookAdherence: number
+  /** Model-written opening scene, shown before the first turn. */
+  opening: string | null
   modules: ToolModules
   cast: CastMember[]
   turns: number
@@ -122,6 +126,8 @@ export interface NewCampaignInput {
   bookId: string | null
   premise: string | null
   bookMode: BookMode
+  bookAdherence: number
+  opening: string | null
   state: GameState
   choices: Choice[]
   modules: ToolModules
@@ -214,6 +220,16 @@ export async function saveCampaign(
 
 export async function deleteCampaign(campaignId: string): Promise<void> {
   await invoke('campaign_delete', { campaignId })
+}
+
+/** Saves a model-written opening scene for a campaign. */
+export async function setCampaignOpening(campaignId: string, opening: string): Promise<void> {
+  await invoke('campaign_opening_set', { campaignId, opening })
+}
+
+/** Removes the latest turn; used after a cancelled generation raced a save. */
+export async function deleteLastTurn(campaignId: string): Promise<number | null> {
+  return invoke<number | null>('turn_delete_last', { campaignId })
 }
 
 export async function appendTurn(

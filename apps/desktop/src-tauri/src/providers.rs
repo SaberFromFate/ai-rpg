@@ -3,16 +3,66 @@
 //! Everything goes through Rust on purpose: no CORS, no secrets in the webview,
 //! and a single place that understands streaming and tool calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 
 const BODY_PREVIEW: usize = 600;
 const RAW_LIMIT: usize = 256 * 1024;
+
+/// Request ids that can be stopped from the interface. A cancelled stream is
+/// dropped on the next chunk, so the local server stops generating immediately.
+pub struct ChatState(pub Mutex<HashMap<String, Arc<AtomicBool>>>);
+
+impl ChatState {
+    pub fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+fn register_cancel(state: &ChatState, request_id: &str) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.0.lock() {
+        map.insert(request_id.to_string(), flag.clone());
+    }
+    flag
+}
+
+fn release_cancel(state: &ChatState, request_id: &str) {
+    if let Ok(mut map) = state.0.lock() {
+        map.remove(request_id);
+    }
+}
+
+/// Removes the cancel flag on every exit path, including `?` early returns.
+struct CancelGuard<'a> {
+    state: &'a ChatState,
+    request_id: String,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        release_cancel(self.state, &self.request_id);
+    }
+}
+
+#[tauri::command]
+pub fn provider_cancel(state: State<'_, ChatState>, request_id: String) -> Result<bool, String> {
+    let map = state.0.lock().map_err(|_| "Запросы заняты".to_string())?;
+    match map.get(&request_id) {
+        Some(flag) => {
+            flag.store(true, Ordering::Relaxed);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,6 +252,7 @@ pub async fn provider_list_models(base_url: String, api_key: Option<String>) -> 
 #[tauri::command]
 pub async fn provider_chat(
     app: AppHandle,
+    state: State<'_, ChatState>,
     request_id: String,
     config: ProviderConfig,
     messages: Vec<ChatMessage>,
@@ -209,6 +260,11 @@ pub async fn provider_chat(
     tool_choice: Option<Value>,
 ) -> Result<ChatOutcome, String> {
     let base = normalize_base(&config.base_url)?;
+    let cancel = register_cancel(&state, &request_id);
+    let _cancel_guard = CancelGuard {
+        state: &*state,
+        request_id: request_id.clone(),
+    };
 
     let messages_json: Vec<Value> = messages
         .iter()
@@ -278,6 +334,9 @@ pub async fn provider_chat(
     let mut finish_reason: Option<String> = None;
 
     while let Some(chunk) = stream.next().await {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Запрос отменён".to_string());
+        }
         let bytes = chunk.map_err(|error| format!("Обрыв потока: {error}"))?;
         let part = String::from_utf8_lossy(&bytes);
         if raw.len() < RAW_LIMIT {

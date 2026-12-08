@@ -1,4 +1,5 @@
 import { detectLocale, type Locale } from '@airpg/ui'
+import { DEFAULT_HOTKEYS, normalizeHotkeys, type HotkeyMap } from './hotkeys'
 
 export type Theme = 'dark' | 'light' | 'sepia'
 
@@ -13,8 +14,8 @@ export interface Preferences {
   fullscreen: boolean
   /** Start the game's right-hand panel collapsed on narrow screens. */
   autoHideSidebar: boolean
-  /** Send newly imported books to the model for a world/character profile. */
-  autoProfileOnImport: boolean
+  /** User-editable keyboard shortcuts. */
+  hotkeys: HotkeyMap
 }
 
 export const PROSE_SIZE_MIN = 15
@@ -31,7 +32,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   measure: 68,
   fullscreen: false,
   autoHideSidebar: true,
-  autoProfileOnImport: false,
+  hotkeys: DEFAULT_HOTKEYS,
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -63,10 +64,7 @@ export function loadPreferences(): Preferences {
         typeof parsed.autoHideSidebar === 'boolean'
           ? parsed.autoHideSidebar
           : DEFAULT_PREFERENCES.autoHideSidebar,
-      autoProfileOnImport:
-        typeof parsed.autoProfileOnImport === 'boolean'
-          ? parsed.autoProfileOnImport
-          : DEFAULT_PREFERENCES.autoProfileOnImport,
+      hotkeys: normalizeHotkeys(parsed.hotkeys),
     }
   } catch {
     return DEFAULT_PREFERENCES

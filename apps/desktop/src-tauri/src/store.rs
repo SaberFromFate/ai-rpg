@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager, State};
 
 pub struct Db(pub Mutex<Connection>);
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -29,6 +29,10 @@ fn new_id() -> String {
 
 fn default_book_mode() -> String {
     "plot".to_string()
+}
+
+fn default_adherence() -> f64 {
+    0.7
 }
 
 fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -76,6 +80,9 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     }
     if version < 4 {
         migrate_v4(connection)?;
+    }
+    if version < 5 {
+        migrate_v5(connection)?;
     }
     Ok(())
 }
@@ -187,6 +194,21 @@ fn migrate_v4(connection: &Connection) -> Result<(), String> {
              ALTER TABLE books ADD COLUMN profile_json TEXT;
              ALTER TABLE campaigns ADD COLUMN cast_json TEXT NOT NULL DEFAULT '[]';
              PRAGMA user_version = 4;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Campaigns now remember how strictly they follow the book and may start with
+/// a model-written opening scene instead of an empty page.
+fn migrate_v5(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "BEGIN;
+             ALTER TABLE campaigns ADD COLUMN book_adherence REAL NOT NULL DEFAULT 0.7;
+             ALTER TABLE campaigns ADD COLUMN opening TEXT;
+             PRAGMA user_version = 5;
              COMMIT;",
         )
         .map_err(|error| error.to_string())?;
@@ -329,6 +351,10 @@ pub struct CampaignSummary {
     pub book_mode: String,
     /// Character offset inside the current chapter that the story has reached.
     pub book_cursor: i64,
+    /// 0..1: how strictly plot campaigns follow the book.
+    pub book_adherence: f64,
+    /// Model-written opening scene, shown before the first player turn.
+    pub opening: Option<String>,
     pub modules: ToolModules,
     /// Player character and the book hero they replace.
     pub cast: Vec<CastMember>,
@@ -375,6 +401,10 @@ pub struct NewCampaign {
     pub premise: Option<String>,
     #[serde(default = "default_book_mode")]
     pub book_mode: String,
+    #[serde(default = "default_adherence")]
+    pub book_adherence: f64,
+    #[serde(default)]
+    pub opening: Option<String>,
     pub state: Value,
     pub choices: Value,
     #[serde(default)]
@@ -412,6 +442,8 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
         chapter: row.get("chapter")?,
         book_mode: row.get("book_mode").unwrap_or_else(|_| default_book_mode()),
         book_cursor: row.get("book_cursor").unwrap_or(0),
+        book_adherence: row.get("book_adherence").unwrap_or(0.7),
+        opening: row.get("opening").unwrap_or(None),
         modules: row
             .get::<_, String>("modules_json")
             .ok()
@@ -434,7 +466,8 @@ const BOOK_SELECT: &str = "SELECT b.id, b.title, b.author, b.format, b.chapter_c
    FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id";
 
 const CAMPAIGN_SELECT: &str = "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
-        c.chapter, c.book_mode, c.book_cursor, c.modules_json, c.cast_json, c.created_at, c.updated_at,
+        c.chapter, c.book_mode, c.book_cursor, c.book_adherence, c.opening, c.modules_json,
+        c.cast_json, c.created_at, c.updated_at,
         (SELECT COUNT(*) FROM turns t WHERE t.campaign_id = c.id) AS turn_count
    FROM campaigns c LEFT JOIN books b ON b.id = c.book_id";
 
@@ -1021,8 +1054,8 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
     let timestamp = now_ms();
     connection
         .execute(
-            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, state_json, choices_json, modules_json, cast_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?11, ?10, ?10)",
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, book_adherence, opening, state_json, choices_json, modules_json, cast_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
             params![
                 id,
                 input.title.trim(),
@@ -1030,11 +1063,13 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
                 input.book_id,
                 input.premise,
                 input.book_mode,
+                input.book_adherence.clamp(0.0, 1.0),
+                input.opening,
                 serde_json::to_string(&input.state).unwrap_or_else(|_| "{}".to_string()),
                 serde_json::to_string(&input.choices).unwrap_or_else(|_| "[]".to_string()),
                 serde_json::to_string(&input.modules).unwrap_or_else(|_| "{}".to_string()),
-                timestamp,
-                serde_json::to_string(&input.cast).unwrap_or_else(|_| "[]".to_string())
+                serde_json::to_string(&input.cast).unwrap_or_else(|_| "[]".to_string()),
+                timestamp
             ],
         )
         .map_err(|error| error.to_string())?;
@@ -1143,6 +1178,58 @@ pub fn campaign_delete(db: State<'_, Db>, campaign_id: String) -> Result<(), Str
         .execute("DELETE FROM campaigns WHERE id = ?1", params![campaign_id])
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Saves the model-written opening scene. It is shown until the first turn and
+/// never overwrites the user's premise.
+#[tauri::command]
+pub fn campaign_opening_set(
+    db: State<'_, Db>,
+    campaign_id: String,
+    opening: String,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute(
+            "UPDATE campaigns SET opening = ?2, updated_at = ?3 WHERE id = ?1",
+            params![campaign_id, opening, now_ms()],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Removes the last turn. Used when a cancelled generation managed to persist
+/// before the interface noticed the cancel.
+#[tauri::command]
+pub fn turn_delete_last(
+    db: State<'_, Db>,
+    campaign_id: String,
+) -> Result<Option<i64>, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let last: Option<i64> = connection
+        .query_row(
+            "SELECT MAX(idx) FROM turns WHERE campaign_id = ?1",
+            params![campaign_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    if let Some(idx) = last {
+        connection
+            .execute(
+                "DELETE FROM turns WHERE campaign_id = ?1 AND idx = ?2",
+                params![campaign_id, idx],
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .execute(
+                "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+                params![campaign_id, now_ms()],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(last)
 }
 
 #[tauri::command]

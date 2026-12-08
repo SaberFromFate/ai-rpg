@@ -17,14 +17,17 @@ import {
   bookProfile,
   bookScene,
   campaignDetail,
+  deleteLastTurn,
   saveCampaign,
+  setCampaignOpening,
   type BookProfile,
   type BookScene,
   type CampaignDetail,
   type CastMember,
   type TurnRecord,
 } from '../lib/library'
-import { activeProvider, runScene } from '../lib/engine'
+import { cancelScene, CancelledError, activeProvider, runScene } from '../lib/engine'
+import { adherenceGuidance, generateOpening } from '../lib/bookProfile'
 import { loadProviders, type ProviderSettings } from '../lib/providers'
 
 interface GameScreenProps {
@@ -211,6 +214,10 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const [sidebarOpen, setSidebarOpen] = useState(
     () => !autoHideSidebar || (typeof window !== 'undefined' && window.innerWidth > 900),
   )
+  const [cancelling, setCancelling] = useState(false)
+  const [openingBusy, setOpeningBusy] = useState(false)
+  const runToken = useRef(0)
+  const runPromise = useRef<Promise<void> | null>(null)
   const feedRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -335,119 +342,212 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         return
       }
 
+      const token = ++runToken.current
       setError(null)
       setDraft('')
       setPending({ action, text: '', tools: [] })
-      try {
-        let context: string | undefined = detail?.campaign.premise ?? undefined
-        let nextCursor: number | undefined
 
-        if (detail?.campaign.mode === 'book' && detail.campaign.bookId) {
-          const world = detail.campaign.bookTitle ?? detail.campaign.title
-          const canon = profile
-            ? [
-                profile.summary ? `СЮЖЕТ КНИГИ: ${profile.summary}` : '',
-                profile.world ? `МИР И РЕАЛИИ: ${profile.world}` : '',
-                profile.tone ? `ТОН: ${profile.tone}` : '',
-                profile.rules ? `ПРАВИЛА МИРА: ${profile.rules}` : '',
+      const task = (async () => {
+        try {
+          let context: string | undefined = detail?.campaign.premise ?? undefined
+          let nextCursor: number | undefined
+
+          if (detail?.campaign.mode === 'book' && detail.campaign.bookId) {
+            const world = detail.campaign.bookTitle ?? detail.campaign.title
+            const adherence = detail.campaign.bookAdherence ?? 0.7
+            const canon = profile
+              ? [
+                  profile.summary ? `СЮЖЕТ КНИГИ: ${profile.summary}` : '',
+                  profile.world ? `МИР И РЕАЛИИ: ${profile.world}` : '',
+                  profile.tone ? `ТОН: ${profile.tone}` : '',
+                  profile.rules ? `ПРАВИЛА МИРА: ${profile.rules}` : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n')
+              : bookExcerpt
+                ? `НАЧАЛО КНИГИ (канон):\n${bookExcerpt}`
+                : ''
+
+            if (detail.campaign.bookMode === 'universe') {
+              // Universe campaigns never replay the plot, but they must not
+              // invent facts that contradict the book's world.
+              context = [
+                detail.campaign.premise,
+                castBrief(detail.campaign.cast),
+                `Вселенная книги «${world}». Сюжет книги не разыгрывается и не пересказывается. ` +
+                  'СТРОГО опирайся на канон ниже: мир, эпоху, места, правила, тон и реалии. ' +
+                  'Не вводи факты, противоречащие канону; если чего-то нет в каноне, оставайся правдоподобным и не спорь с ним.',
+                adherenceGuidance(adherence, locale, 'universe'),
+                canon,
               ]
                 .filter(Boolean)
-                .join('\n')
-            : bookExcerpt
-              ? `НАЧАЛО КНИГИ (канон):\n${bookExcerpt}`
-              : ''
-
-          if (detail.campaign.bookMode === 'universe') {
-            // Universe campaigns never replay the plot, but they must not
-            // invent facts that contradict the book's world.
-            context = [
-              detail.campaign.premise,
-              castBrief(detail.campaign.cast),
-              `Вселенная книги «${world}». Сюжет книги не разыгрывается и не пересказывается. ` +
-                'СТРОГО опирайся на канон ниже: мир, эпоху, места, правила, тон и реалии. ' +
-                'Не вводи факты, противоречащие канону; если чего-то нет в каноне, оставайся правдоподобным и не спорь с ним.',
-              canon,
-            ]
-              .filter(Boolean)
-              .join('\n\n')
-          } else {
-            // The model is trusted with the rest of the chapter so it can steer
-            // the scene toward canon, but it must not reveal future events.
-            const beat = await bookScene(
-              detail.campaign.bookId,
-              detail.campaign.chapter,
-              detail.campaign.bookCursor,
-              1600,
-              1400,
-              24000,
-            )
-            if (!beat.fragment.trim()) {
-              setError(t('game.chapterFinished'))
-              setPending(null)
-              return
+                .join('\n\n')
+            } else {
+              // The model is trusted with the rest of the chapter so it can steer
+              // the scene toward canon, but it must not reveal future events.
+              const beat = await bookScene(
+                detail.campaign.bookId,
+                detail.campaign.chapter,
+                detail.campaign.bookCursor,
+                1600,
+                1400,
+                24000,
+              )
+              if (!beat.fragment.trim()) {
+                setError(t('game.chapterFinished'))
+                setPending(null)
+                return
+              }
+              context = [
+                detail.campaign.premise,
+                castBrief(detail.campaign.cast),
+                canon,
+                `ТЫ ЗНАЕШЬ СЮЖЕТ ЭТОЙ ГЛАВЫ НАПЕРЁД. Игрок — нет. ` +
+                  'Веди сцену к канону, но не пересказывай будущие события, не называй их и не намекай на них прямо. ' +
+                  'Если игрок уходит в сторону, мягко возвращай историю к событиям книги.',
+                adherenceGuidance(adherence, locale, 'plot'),
+                beat.future.trim()
+                  ? `ДАЛЬШЕ В КНИГЕ (секрет для игрока, канон для тебя):\n${beat.future}`
+                  : '',
+                beat.before.trim()
+                  ? `УЖЕ ПРОИЗОШЛО В КНИГЕ (для непрерывности, не пересказывай заново):\n${beat.before}`
+                  : '',
+                `СЕЙЧАС РАЗЫГРАЙ ИМЕННО ЭТОТ ФРАГМЕНТ, не забегая дальше:\n${beat.fragment}`,
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+              nextCursor = beat.nextCursor
             }
-            context = [
-              detail.campaign.premise,
-              castBrief(detail.campaign.cast),
-              canon,
-              `ТЫ ЗНАЕШЬ СЮЖЕТ ЭТОЙ ГЛАВЫ НАПЕРЁД. Игрок — нет. ` +
-                'Веди сцену к канону, но не пересказывай будущие события, не называй их и не намекай на них прямо. ' +
-                'Если игрок уходит в сторону, мягко возвращай историю к событиям книги.',
-              beat.future.trim()
-                ? `ДАЛЬШЕ В КНИГЕ (секрет для игрока, канон для тебя):\n${beat.future}`
-                : '',
-              beat.before.trim()
-                ? `УЖЕ ПРОИЗОШЛО В КНИГЕ (для непрерывности, не пересказывай заново):\n${beat.before}`
-                : '',
-              `СЕЙЧАС РАЗЫГРАЙ ИМЕННО ЭТОТ ФРАГМЕНТ, не забегая дальше:\n${beat.fragment}`,
-            ]
+          } else {
+            context = [detail?.campaign.premise, castBrief(detail?.campaign.cast ?? [])]
               .filter(Boolean)
               .join('\n\n')
-            nextCursor = beat.nextCursor
           }
-        } else {
-          context = [detail?.campaign.premise, castBrief(detail?.campaign.cast ?? [])]
-            .filter(Boolean)
-            .join('\n\n')
+
+          const alive = () => token === runToken.current
+          const result = await runScene({
+            provider,
+            state,
+            turns: turns.map((turn) => ({ action: turn.action, narration: turn.narration })),
+            action,
+            context: context || undefined,
+            locale,
+            modules,
+            onDelta: (text) => {
+              if (alive()) setPending((current) => (current ? { ...current, text: current.text + text } : current))
+            },
+            onTool: (invocation) => {
+              if (alive()) {
+                setPending((current) =>
+                  current ? { ...current, tools: [...current.tools, invocation] } : current,
+                )
+              }
+            },
+            onRound: () => {
+              if (alive()) setPending((current) => (current ? { ...current, text: '' } : current))
+            },
+            onStreamReset: () => {
+              if (alive()) setPending((current) => (current ? { ...current, text: '' } : current))
+            },
+          })
+
+          // The player pressed Cancel while the model was still writing: do not
+          // append a half-written turn.
+          if (!alive()) return
+
+          const record = await appendTurn(
+            campaignId,
+            action,
+            result.narration,
+            result.choices,
+            result.raw,
+            result.invocations,
+            result.warnings,
+          )
+          if (!alive()) {
+            // Cancel raced the insert: drop it so the previous turn is restored.
+            await deleteLastTurn(campaignId)
+            return
+          }
+          setTurns((previous) => [...previous, record])
+          await persist(result.state, result.choices, undefined, nextCursor)
+        } catch (reason) {
+          if (reason instanceof CancelledError) {
+            setDraft(action)
+            return
+          }
+          setError(reason instanceof Error ? reason.message : String(reason))
+          setDraft(action)
         }
+      })()
 
-        const result = await runScene({
-          provider,
-          state,
-          turns: turns.map((turn) => ({ action: turn.action, narration: turn.narration })),
-          action,
-          context: context || undefined,
-          locale,
-          modules,
-          onDelta: (text) => setPending((current) => (current ? { ...current, text: current.text + text } : current)),
-          onTool: (invocation) =>
-            setPending((current) =>
-              current ? { ...current, tools: [...current.tools, invocation] } : current,
-            ),
-          onRound: () => setPending((current) => (current ? { ...current, text: '' } : current)),
-          onStreamReset: () => setPending((current) => (current ? { ...current, text: '' } : current)),
-        })
-
-        const record = await appendTurn(
-          campaignId,
-          action,
-          result.narration,
-          result.choices,
-          result.raw,
-          result.invocations,
-          result.warnings,
-        )
-        setTurns((previous) => [...previous, record])
-        await persist(result.state, result.choices, undefined, nextCursor)
-      } catch (reason) {
-        setError(reason instanceof Error ? reason.message : String(reason))
-        setDraft(action)
+      runPromise.current = task
+      try {
+        await task
       } finally {
-        setPending(null)
+        if (runPromise.current === task) runPromise.current = null
+        if (token === runToken.current) setPending(null)
       }
     },
     [campaignId, detail, locale, modules, pending, persist, provider, state, t, turns],
   )
+
+  /** Stops the model and rolls the campaign back to the turn before this one. */
+  const cancel = useCallback(async () => {
+    if (!pending || !detail || !state) return
+    const action = pending.action
+    const previousTurns = turns.length
+    runToken.current += 1
+    setCancelling(true)
+    try {
+      await cancelScene()
+      await runPromise.current?.catch(() => undefined)
+      let value = await campaignDetail(campaignId)
+      if (value.turns.length > previousTurns) {
+        await deleteLastTurn(campaignId)
+        await saveCampaign(campaignId, state, choices, undefined, detail.campaign.bookCursor, modules)
+        value = await campaignDetail(campaignId)
+      }
+      setDetail(value)
+      setState(normalizeState(value.state))
+      setChoices(value.choices)
+      setTurns(value.turns)
+      setPending(null)
+      setDraft(action)
+      setError(null)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setCancelling(false)
+    }
+  }, [campaignId, choices, detail, modules, pending, state, turns.length])
+
+  const writeOpening = useCallback(async () => {
+    if (!detail || !provider || openingBusy) return
+    setOpeningBusy(true)
+    setError(null)
+    try {
+      const text = await generateOpening({
+        provider,
+        locale,
+        title: detail.campaign.title,
+        premise: detail.campaign.premise ?? '',
+        bookId: detail.campaign.bookId,
+        bookMode: detail.campaign.bookMode,
+        adherence: detail.campaign.bookAdherence ?? 0.7,
+        profile,
+        cast: detail.campaign.cast,
+      })
+      await setCampaignOpening(campaignId, text)
+      setDetail((current) =>
+        current ? { ...current, campaign: { ...current.campaign, opening: text } } : current,
+      )
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setOpeningBusy(false)
+    }
+  }, [campaignId, detail, locale, openingBusy, profile, provider])
 
   const changeChapter = useCallback(
     async (delta: number) => {
@@ -595,8 +695,34 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       <section className="game__stage">
         <div className="narration" ref={feedRef}>
           <div className="narration__inner">
-            {detail.campaign.premise && turns.length === 0 ? (
-              <p className="prose prose--past">{detail.campaign.premise}</p>
+            {turns.length === 0 && (detail.campaign.opening || detail.campaign.premise) ? (
+              <div className="game__opening">
+                <p className="prose prose--past">
+                  {detail.campaign.opening ?? detail.campaign.premise}
+                </p>
+                {detail.campaign.opening ? null : provider ? (
+                  <Button
+                    variant="ghost"
+                    onClick={() => void writeOpening()}
+                    disabled={openingBusy}
+                  >
+                    {openingBusy ? t('game.openingWriting') : t('game.generateOpening')}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {turns.length === 0 && !detail.campaign.opening && !detail.campaign.premise && provider ? (
+              <div className="game__opening">
+                <Button
+                  variant="primary"
+                  onClick={() => void writeOpening()}
+                  disabled={openingBusy}
+                >
+                  {openingBusy ? t('game.openingWriting') : t('game.generateOpening')}
+                </Button>
+                <p className="hint">{t('game.openingHint')}</p>
+              </div>
             ) : null}
 
             {turns.map((turn) => (
@@ -643,6 +769,12 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                 ) : (
                   <p className="turn__system">{t('game.thinking')}</p>
                 )}
+                <div className="game__cancelRow">
+                  <Button variant="ghost" onClick={() => void cancel()} disabled={cancelling}>
+                    {cancelling ? t('game.cancelling') : t('game.cancelTurn')}
+                  </Button>
+                  <span className="hint">{t('game.cancelHint')}</span>
+                </div>
               </div>
             ) : null}
 

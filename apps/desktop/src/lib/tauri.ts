@@ -80,6 +80,15 @@ export async function listModels(baseUrl: string, apiKey: string | null): Promis
 
 export type ToolChoice = 'auto' | 'none' | 'required' | { name: string }
 
+/** Stops a streamed completion on the Rust side. */
+export async function cancelChat(requestId: string): Promise<boolean> {
+  try {
+    return await invoke<boolean>('provider_cancel', { requestId })
+  } catch {
+    return false
+  }
+}
+
 export async function chat(
   requestId: string,
   config: ProviderConfig,

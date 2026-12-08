@@ -22,6 +22,8 @@ import {
 } from './lib/library'
 import { activeProvider } from './lib/engine'
 import { extractBookProfile } from './lib/bookProfile'
+import { ensureDownloads } from './lib/downloads'
+import { matchesHotkey, type HotkeyAction } from './app/hotkeys'
 import { getPlatformInfo, openDevTools, setMenuLanguage, type PlatformInfo } from './lib/tauri'
 import { GameScreen } from './screens/GameScreen'
 import { LibraryScreen, type LibraryTab } from './screens/LibraryScreen'
@@ -120,6 +122,12 @@ export function App() {
     void reloadLibrary()
   }, [reloadLibrary])
 
+  // Downloads live in a module-level store: they keep streaming while the user
+  // switches tabs or windows, and their progress is restored on return.
+  useEffect(() => {
+    ensureDownloads()
+  }, [])
+
   // Coming back from the reader or the game screen must show fresh counters,
   // turn counts and reading progress.
   useEffect(() => {
@@ -136,31 +144,9 @@ export function App() {
     try {
       const { books, errors } = await pickAndImportBooks()
       if (books.length > 0) {
-        let profiled = 0
-        if (preferences.autoProfileOnImport) {
-          const provider = activeProvider()
-          if (provider) {
-            for (const book of books) {
-              try {
-                const profile = await extractBookProfile(book.id, provider, preferences.locale)
-                await saveBookProfile(book.id, profile)
-                profiled += 1
-                setToast(t('library.profilingOne', { title: book.title }))
-              } catch {
-                /* keep the book even when the profile pass fails */
-              }
-            }
-          } else {
-            setToast(t('library.profileNeedProvider'))
-          }
-        }
         await reloadLibrary()
         setLibraryTab('books')
-        setToast(
-          profiled > 0
-            ? t('library.importedProfiles', { books: books.length, profiles: profiled })
-            : t('library.imported', { count: books.length }),
-        )
+        setToast(t('library.imported', { count: books.length }))
       }
       if (errors.length > 0) {
         setToast(t('library.importFailed', { message: errors[0] }))
@@ -172,7 +158,7 @@ export function App() {
     } finally {
       setBusy(null)
     }
-  }, [busy, preferences.autoProfileOnImport, preferences.locale, reloadLibrary, t])
+  }, [busy, reloadLibrary, t])
 
   const profileBook = useCallback(
     async (book: BookSummary) => {
@@ -344,6 +330,7 @@ export function App() {
   )
 
   useEffect(() => {
+    const hotkeys = preferences.hotkeys
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'F12') {
         event.preventDefault()
@@ -351,66 +338,32 @@ export function App() {
         return
       }
 
-      if (!event.ctrlKey && !event.metaKey) return
+      const bindings: Array<[HotkeyAction, () => void]> = [
+        ['nav.library', () => navigate('library')],
+        ['nav.game', () => navigate('game')],
+        ['nav.settings', () => navigate('settings')],
+        ['new.campaign', () => handleMenuAction('new_campaign')],
+        ['book.import', () => handleMenuAction('import_book')],
+        ['theme.cycle', () => setPreferences((previous) => ({ ...previous, theme: nextTheme(previous.theme) }))],
+        ['fullscreen', () => handleMenuAction('fullscreen')],
+        ['rewind', () => handleMenuAction('rewind')],
+        ['proceed', () => handleMenuAction('proceed')],
+        ['quit', () => handleMenuAction('quit')],
+      ]
 
-      if (!event.shiftKey && !event.altKey) {
-        switch (event.code) {
-          case 'Digit1':
-          case 'Digit2':
-          case 'Digit3':
-            event.preventDefault()
-            navigate(event.code === 'Digit1' ? 'library' : event.code === 'Digit2' ? 'game' : 'settings')
-            return
-          case 'KeyN':
-            event.preventDefault()
-            handleMenuAction('new_campaign')
-            return
-          case 'KeyO':
-            event.preventDefault()
-            handleMenuAction('import_book')
-            return
-          case 'KeyS':
-            event.preventDefault()
-            handleMenuAction('save')
-            return
-          case 'KeyQ':
-            event.preventDefault()
-            handleMenuAction('quit')
-            return
-          case 'Enter':
-            if (isTypingTarget(event.target)) return
-            event.preventDefault()
-            handleMenuAction('proceed')
-            return
-          default:
-            return
-        }
-      }
-
-      if (event.altKey) return
-
-      // `event.code` keeps shortcuts working on a non-Latin keyboard layout.
-      switch (event.code) {
-        case 'KeyT':
-          event.preventDefault()
-          setPreferences((previous) => ({ ...previous, theme: nextTheme(previous.theme) }))
-          break
-        case 'KeyZ':
-          event.preventDefault()
-          handleMenuAction('rewind')
-          break
-        case 'KeyF':
-          event.preventDefault()
-          handleMenuAction('fullscreen')
-          break
-        default:
-          break
+      for (const [action, run] of bindings) {
+        const spec = hotkeys[action]
+        if (!spec || !matchesHotkey(event, spec)) continue
+        if (action === 'proceed' && isTypingTarget(event.target)) return
+        event.preventDefault()
+        run()
+        return
       }
     }
 
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [handleMenuAction, navigate])
+  }, [handleMenuAction, navigate, preferences.hotkeys])
 
   const dismissToast = useCallback(() => setToast(null), [])
   const activeCampaignTitle = snapshot.campaigns.find((item) => item.id === activeCampaign)?.title

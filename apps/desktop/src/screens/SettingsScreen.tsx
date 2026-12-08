@@ -1,5 +1,6 @@
 import { Button, Icon, Panel, Segmented, type IconName, type Locale, type Translate } from '@airpg/ui'
 import { EnginePanel } from '../components/EnginePanel'
+import { HotkeysPanel } from '../components/HotkeysPanel'
 import { ProvidersPanel } from '../components/ProvidersPanel'
 import { UpdatePanel } from '../components/UpdatePanel'
 import {
@@ -27,12 +28,14 @@ const TABS: ReadonlyArray<{
   icon: IconName
   labelKey:
     | 'settings.tab.appearance'
+    | 'settings.tab.controls'
     | 'settings.tab.providers'
     | 'settings.tab.engine'
     | 'settings.tab.language'
     | 'settings.tab.about'
 }> = [
   { id: 'appearance', icon: 'palette', labelKey: 'settings.tab.appearance' },
+  { id: 'controls', icon: 'settings', labelKey: 'settings.tab.controls' },
   { id: 'providers', icon: 'server', labelKey: 'settings.tab.providers' },
   { id: 'engine', icon: 'spark', labelKey: 'settings.tab.engine' },
   { id: 'language', icon: 'globe', labelKey: 'settings.tab.language' },
@@ -147,19 +150,15 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 </label>
                 <p className="hint">{t('settings.appearance.autoHideSidebarHint')}</p>
               </Panel>
-
-              <Panel title={t('settings.appearance.books')}>
-                <label className="checkbox">
-                  <input
-                    type="checkbox"
-                    checked={preferences.autoProfileOnImport}
-                    onChange={(event) => onChange({ autoProfileOnImport: event.target.checked })}
-                  />
-                  <span>{t('settings.appearance.autoProfile')}</span>
-                </label>
-                <p className="hint">{t('settings.appearance.autoProfileHint')}</p>
-              </Panel>
             </>
+          ) : null}
+
+          {tab === 'controls' ? (
+            <HotkeysPanel
+              t={t}
+              hotkeys={preferences.hotkeys}
+              onChange={(hotkeys) => onChange({ hotkeys })}
+            />
           ) : null}
 
           {tab === 'providers' ? <ProvidersPanel t={t} /> : null}
@@ -186,7 +185,7 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 <dl className="about__rows">
                   <div className="about__row">
                     <dt>{t('settings.about.version')}</dt>
-                    <dd>{platform?.version ?? '0.3.0'}</dd>
+                    <dd>{platform?.version ?? '0.3.1'}</dd>
                   </div>
                   <div className="about__row">
                     <dt>{t('settings.about.platform')}</dt>

@@ -11,8 +11,31 @@ import {
   type ToolInvocation,
   type ToolModules,
 } from '@airpg/core'
-import { chat, loadSecret, onChatDelta } from './tauri'
+import { chat, cancelChat, loadSecret, onChatDelta } from './tauri'
 import { loadProviders, type ProviderSettings } from './providers'
+
+const activeRequests = new Set<string>()
+
+/** A generation stopped by the player, not a provider failure. */
+export class CancelledError extends Error {
+  constructor() {
+    super('cancelled')
+    this.name = 'CancelledError'
+  }
+}
+
+function isCancelled(error: unknown): boolean {
+  if (error instanceof CancelledError) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /отменён|cancelled|canceled|aborted/i.test(message)
+}
+
+/** Stops every in-flight completion started by the game screen. */
+export async function cancelScene(): Promise<void> {
+  const ids = [...activeRequests]
+  activeRequests.clear()
+  await Promise.all(ids.map((id) => cancelChat(id)))
+}
 
 function requestId(): string {
   try {
@@ -40,6 +63,7 @@ function createClient(
   return {
     async chat(request) {
       const id = requestId()
+      activeRequests.add(id)
       let stop: (() => void) | undefined
       // Internal calls (state audit, choices nudge) must not leak into the prose feed.
       if (onDelta && request.stream !== false) {
@@ -60,7 +84,10 @@ function createClient(
           toolCalls: outcome.toolCalls,
           finishReason: outcome.finishReason,
         }
+      } catch (error) {
+        throw isCancelled(error) ? new CancelledError() : error
       } finally {
+        activeRequests.delete(id)
         stop?.()
       }
     },
@@ -164,6 +191,7 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
         }
       }
     } catch (error) {
+      if (isCancelled(error)) throw new CancelledError()
       // Tool calling is an extension: a provider that rejects tools (400) or a
       // model that cannot call them must still be playable.
       console.warn('Tool turn failed, falling back to narration:', error)

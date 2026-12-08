@@ -45,6 +45,8 @@ pub fn run() {
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             app.manage(store::Db(std::sync::Mutex::new(database)));
             app.manage(engine::EngineState(std::sync::Mutex::new(None)));
+            app.manage(engine::DownloadState::new());
+            app.manage(providers::ChatState::new());
 
             // macOS: native menu in the system menu bar. Other platforms use the
             // in-app menu bar component, so no native menu is attached there.
@@ -83,6 +85,7 @@ pub fn run() {
             commands::set_menu_language,
             providers::provider_list_models,
             providers::provider_chat,
+            providers::provider_cancel,
             providers::provider_probe_tools,
             secrets::secret_set,
             secrets::secret_get,
@@ -102,8 +105,10 @@ pub fn run() {
             store::campaign_create,
             store::campaign_detail,
             store::campaign_save,
+            store::campaign_opening_set,
             store::campaign_delete,
             store::turn_append,
+            store::turn_delete_last,
             engine::hardware_info,
             engine::engine_install,
             engine::engine_info,
@@ -113,6 +118,7 @@ pub fn run() {
             engine::engine_status,
             engine::model_catalog,
             engine::model_download,
+            engine::download_cancel,
             engine::model_list,
             engine::model_delete
         ])

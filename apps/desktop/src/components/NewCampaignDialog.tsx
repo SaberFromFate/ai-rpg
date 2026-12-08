@@ -3,7 +3,7 @@ import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
 import { createInitialState, DEFAULT_MODULES, type Choice, type GameState, type ToolModules } from '@airpg/core'
 import { activeProvider } from '../lib/engine'
-import { extractBookProfile } from '../lib/bookProfile'
+import { extractBookProfile, generateOpening } from '../lib/bookProfile'
 import {
   bookCharacters,
   bookProfile,
@@ -58,6 +58,11 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [profileReady, setProfileReady] = useState(false)
   const [profileBusy, setProfileBusy] = useState(false)
   const [profileStatus, setProfileStatus] = useState<string | null>(null)
+  const [adherence, setAdherence] = useState(70)
+  const [extractOnStart, setExtractOnStart] = useState(true)
+  const [generateOpen, setGenerateOpen] = useState(true)
+  const [phase, setPhase] = useState<string | null>(null)
+  const providerAvailable = Boolean(activeProvider())
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -152,6 +157,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
     }
     setBusy(true)
     setError(null)
+    setPhase(t('campaign.phase.preparing'))
     try {
       // Several books are stitched into one virtual volume, so the plot engine
       // still works with a single book id and a single chapter sequence.
@@ -175,6 +181,41 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
               },
             ]
           : []
+      const provider = activeProvider()
+      let profile = campaignBookId && profileReady ? await bookProfile(campaignBookId) : null
+
+      // The profile is an option at campaign start, not a global setting.
+      if (mode === 'book' && campaignBookId && extractOnStart && provider && !profile) {
+        setPhase(t('campaign.phase.profile'))
+        try {
+          profile = await extractBookProfile(campaignBookId, provider, locale)
+          await saveBookProfile(campaignBookId, profile)
+        } catch {
+          /* the campaign is still playable without a profile */
+        }
+      }
+
+      let opening: string | null = null
+      if (generateOpen && provider) {
+        setPhase(t('campaign.phase.opening'))
+        try {
+          opening = await generateOpening({
+            provider,
+            locale,
+            title: finalTitle,
+            premise: premise.trim(),
+            bookId: campaignBookId,
+            bookMode,
+            adherence: adherence / 100,
+            profile,
+            cast,
+          })
+        } catch {
+          /* an empty opening is better than a failed campaign */
+        }
+      }
+
+      setPhase(t('campaign.creating'))
       const state: GameState = createInitialState({
         location: mode === 'book' && book ? book.title : locale === 'ru' ? 'Неизвестное место' : 'Unknown place',
         character: {
@@ -189,6 +230,8 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
         bookId: campaignBookId,
         premise: premise.trim() || null,
         bookMode,
+        bookAdherence: mode === 'book' ? adherence / 100 : 0.7,
+        opening,
         state,
         choices,
         modules,
@@ -199,6 +242,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
       setBusy(false)
+      setPhase(null)
     }
   }
 
@@ -311,6 +355,23 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
                     <span>{t('campaign.bookMode.universeHint')}</span>
                   </button>
                 </div>
+              </div>
+
+              <div className="field">
+                <label className="field__label" htmlFor="campaign-adherence">
+                  {t('campaign.field.adherence')}: {adherence}%
+                </label>
+                <input
+                  id="campaign-adherence"
+                  className="range"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={adherence}
+                  onChange={(event) => setAdherence(Number(event.target.value))}
+                />
+                <p className="field__hint">{t('campaign.field.adherenceHint')}</p>
               </div>
             </>
           ) : null}
@@ -439,6 +500,14 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
 
               <div className="field profile-box">
                 <span className="field__label">{t('campaign.profile.title')}</span>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={extractOnStart}
+                    onChange={(event) => setExtractOnStart(event.target.checked)}
+                  />
+                  <span>{t('campaign.profile.onStart')}</span>
+                </label>
                 <p className="field__hint">
                   {profileReady ? t('campaign.profile.exists') : t('campaign.profile.hint')}
                 </p>
@@ -488,6 +557,20 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
           </div>
 
           <div className="field">
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={generateOpen}
+                onChange={(event) => setGenerateOpen(event.target.checked)}
+              />
+              <span>{t('campaign.field.generateOpening')}</span>
+            </label>
+            <p className="field__hint">
+              {providerAvailable ? t('campaign.field.generateOpeningHint') : t('campaign.profile.needProvider')}
+            </p>
+          </div>
+
+          <div className="field">
             <span className="field__label">{t('campaign.field.modules')}</span>
             <p className="field__hint">{t('campaign.field.modulesHint')}</p>
             <div className="module-grid">
@@ -520,7 +603,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
             {t('providers.cancel')}
           </Button>
           <Button variant="primary" onClick={() => void submit()} disabled={busy}>
-            {busy ? t('campaign.creating') : t('campaign.create')}
+            {busy ? (phase ?? t('campaign.creating')) : t('campaign.create')}
           </Button>
         </footer>
       </div>

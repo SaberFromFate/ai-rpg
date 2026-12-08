@@ -5,12 +5,13 @@
 //! downloads a prebuilt llama.cpp, suggests GGUF models that fit the machine and
 //! starts the OpenAI-compatible server itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,16 @@ const USER_AGENT: &str = "ai-rpg-local-engine";
 const LLAMA_REPO: &str = "ggml-org/llama.cpp";
 
 pub struct EngineState(pub Mutex<Option<EngineHandle>>);
+
+/// One flag per in-flight download. The flag is shared with the streaming loop,
+/// so `download_cancel` can stop an archive or a model without killing the app.
+pub struct DownloadState(pub Mutex<HashMap<String, Arc<AtomicBool>>>);
+
+impl DownloadState {
+    pub fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
 
 pub struct EngineHandle {
     pub child: Child,
@@ -65,6 +76,13 @@ pub struct DownloadProgress {
     pub name: String,
     pub received: u64,
     pub total: u64,
+    /// Bytes per second over the last reporting window.
+    pub speed_bps: u64,
+    /// Estimated seconds left; 0 when the total size is unknown.
+    pub eta_secs: u64,
+    /// `active`, `done`, `cancelled` or `error`.
+    pub status: String,
+    pub message: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +103,8 @@ pub struct ModelSuggestion {
     pub moe: bool,
     /// Active parameters per token for MoE models ("3B"), otherwise empty.
     pub active: String,
+    /// The family is known to emit OpenAI-style tool calls reliably.
+    pub tool_support: bool,
 }
 
 #[derive(Serialize)]
@@ -223,6 +243,10 @@ fn fallback_gpus() -> Vec<GpuInfo> {
             if name.is_empty() {
                 return None;
             }
+            let lower = name.to_lowercase();
+            if lower.contains("basic display") || lower.contains("remote") || lower.contains("virtual") {
+                return None;
+            }
             let bytes = item.get("AdapterRAM").and_then(Value::as_u64).unwrap_or(0);
             let vram = bytes as f64 / 1024.0 / 1024.0 / 1024.0;
             Some(GpuInfo {
@@ -268,6 +292,40 @@ fn fallback_gpus() -> Vec<GpuInfo> {
 
 #[cfg(target_os = "linux")]
 fn fallback_gpus() -> Vec<GpuInfo> {
+    // `lspci` is not installed everywhere, but DRM nodes exist on any machine
+    // with a GPU driver; that is enough to choose the Vulkan build.
+    let mut gpus = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let vendor = std::fs::read_to_string(device.join("vendor"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let label = match vendor.as_str() {
+                "0x10de" => "NVIDIA GPU",
+                "0x1002" | "0x1022" => "AMD GPU",
+                "0x8086" => "Intel GPU",
+                _ => "GPU",
+            };
+            let vram = std::fs::read_to_string(device.join("mem_info_vram_total"))
+                .ok()
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .map(|bytes| (bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0)
+                .unwrap_or(0.0);
+            gpus.push(GpuInfo {
+                name: format!("{label} ({name})"),
+                vram_gb: vram,
+            });
+        }
+    }
+    if !gpus.is_empty() {
+        return gpus;
+    }
     let Some(text) = command_output("lspci", &[]) else {
         return Vec::new();
     };
@@ -330,6 +388,46 @@ pub async fn hardware_info() -> Result<HardwareInfo, String> {
         .map_err(|error| format!("Проверка железа: {error}"))
 }
 
+fn download_key(kind: &str, name: &str) -> String {
+    format!("{kind}:{name}")
+}
+
+fn emit_download(app: &AppHandle, progress: DownloadProgress) {
+    let _ = app.emit("download:progress", progress);
+}
+
+fn download_finished(
+    app: &AppHandle,
+    kind: &str,
+    name: &str,
+    received: u64,
+    total: u64,
+    status: &str,
+    message: Option<String>,
+) {
+    if let Some(state) = app.try_state::<DownloadState>() {
+        if let Ok(mut map) = state.0.lock() {
+            map.remove(&download_key(kind, name));
+        }
+    }
+    emit_download(
+        app,
+        DownloadProgress {
+            kind: kind.to_string(),
+            name: name.to_string(),
+            received,
+            total,
+            speed_bps: 0,
+            eta_secs: 0,
+            status: status.to_string(),
+            message,
+        },
+    );
+}
+
+/// Streams `url` into `destination` while emitting speed, percentage and ETA.
+/// The transfer owns an `AtomicBool` in `DownloadState`, so the interface can
+/// cancel it and keep running in the background when its panel is unmounted.
 async fn download(
     app: &AppHandle,
     kind: &str,
@@ -337,47 +435,125 @@ async fn download(
     url: &str,
     destination: &Path,
 ) -> Result<(), String> {
-    let response = http_client()?
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("Не удалось скачать {name}: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("{name}: HTTP {}", response.status().as_u16()));
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Some(state) = app.try_state::<DownloadState>() {
+        if let Ok(mut map) = state.0.lock() {
+            map.insert(download_key(kind, name), flag.clone());
+        }
     }
+
+    let client = match http_client() {
+        Ok(client) => client,
+        Err(error) => {
+            download_finished(app, kind, name, 0, 0, "error", Some(error.clone()));
+            return Err(error);
+        }
+    };
+
+    let response = match client.get(url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            let message = format!("Не удалось скачать {name}: {error}");
+            download_finished(app, kind, name, 0, 0, "error", Some(message.clone()));
+            return Err(message);
+        }
+    };
+    if !response.status().is_success() {
+        let message = format!("{name}: HTTP {}", response.status().as_u16());
+        download_finished(app, kind, name, 0, 0, "error", Some(message.clone()));
+        return Err(message);
+    }
+
     let total = response.content_length().unwrap_or(0);
-    let mut file = File::create(destination).map_err(|error| error.to_string())?;
+    let mut file = match File::create(destination) {
+        Ok(file) => file,
+        Err(error) => {
+            download_finished(app, kind, name, 0, total, "error", Some(error.to_string()));
+            return Err(error.to_string());
+        }
+    };
     let mut received: u64 = 0;
     let mut stream = response.bytes_stream();
     let mut last_emit = std::time::Instant::now();
+    let mut window_bytes: u64 = 0;
+    let mut cancelled = false;
+    let mut failure: Option<String> = None;
 
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|error| format!("Обрыв загрузки: {error}"))?;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
+        if flag.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failure = Some(format!("Обрыв загрузки: {error}"));
+                break;
+            }
+        };
+        if let Err(error) = file.write_all(&bytes) {
+            failure = Some(error.to_string());
+            break;
+        }
         received += bytes.len() as u64;
+        window_bytes += bytes.len() as u64;
         if last_emit.elapsed().as_millis() > 200 {
+            let elapsed = last_emit.elapsed().as_secs_f64().max(0.001);
+            let speed = (window_bytes as f64 / elapsed) as u64;
+            let remaining = total.saturating_sub(received);
+            let eta = if speed > 0 { remaining / speed } else { 0 };
             last_emit = std::time::Instant::now();
-            let _ = app.emit(
-                "download:progress",
+            window_bytes = 0;
+            emit_download(
+                app,
                 DownloadProgress {
                     kind: kind.to_string(),
                     name: name.to_string(),
                     received,
                     total,
+                    speed_bps: speed,
+                    eta_secs: eta,
+                    status: "active".to_string(),
+                    message: None,
                 },
             );
         }
     }
-    let _ = app.emit(
-        "download:progress",
-        DownloadProgress {
-            kind: kind.to_string(),
-            name: name.to_string(),
-            received,
-            total: total.max(received),
-        },
-    );
+
+    let _ = file.flush();
+    drop(file);
+
+    if cancelled {
+        let _ = std::fs::remove_file(destination);
+        download_finished(app, kind, name, received, total, "cancelled", None);
+        return Err("Загрузка отменена".to_string());
+    }
+    if let Some(error) = failure {
+        let _ = std::fs::remove_file(destination);
+        download_finished(app, kind, name, received, total, "error", Some(error.clone()));
+        return Err(error);
+    }
+
+    download_finished(app, kind, name, received, total, "done", None);
     Ok(())
+}
+
+/// Sets the cancel flag for a running transfer. Returns false when it already
+/// finished, which lets the UI treat the click as harmless.
+#[tauri::command]
+pub fn download_cancel(
+    state: State<'_, DownloadState>,
+    kind: String,
+    name: String,
+) -> Result<bool, String> {
+    let map = state.0.lock().map_err(|_| "Загрузки заняты".to_string())?;
+    match map.get(&download_key(&kind, &name)) {
+        Some(flag) => {
+            flag.store(true, Ordering::Relaxed);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 fn unzip(archive: &Path, target: &Path) -> Result<(), String> {
@@ -665,13 +841,401 @@ pub async fn engine_delete(
 
 #[tauri::command]
 pub async fn model_catalog() -> Result<Vec<ModelSuggestion>, String> {
-    tauri::async_runtime::spawn_blocking(build_catalog)
+    let hardware = tauri::async_runtime::spawn_blocking(probe_hardware)
         .await
-        .map_err(|error| format!("Подбор моделей: {error}"))
+        .map_err(|error| format!("Подбор моделей: {error}"))?;
+    // Prefer a live Hugging Face search so the list is not frozen at build time.
+    // Offline machines still get a verified fallback list.
+    match hf_catalog(&hardware).await {
+        Ok(models) if !models.is_empty() => Ok(models),
+        _ => Ok(fallback_catalog(&hardware)),
+    }
 }
 
-fn build_catalog() -> Vec<ModelSuggestion> {
-    let hardware = probe_hardware();
+/// Families that follow an OpenAI-compatible tool-call format and are published
+/// as single-file GGUF builds. The list is only a search hint: the actual
+/// repositories, sizes and URLs come from the Hugging Face API.
+const TOOL_FAMILIES: &[(&str, &str)] = &[
+    ("Qwen3 GGUF", "Qwen3"),
+    ("Qwen2.5 Instruct GGUF", "Qwen2.5"),
+    ("Llama 3.1 Instruct GGUF", "Llama 3.1"),
+    ("Mistral Nemo Instruct GGUF", "Mistral Nemo"),
+    ("Hermes 3 GGUF", "Hermes 3"),
+    ("GLM-4 GGUF", "GLM-4"),
+    ("DeepSeek V2 Lite GGUF", "DeepSeek V2 Lite"),
+    ("Mixtral GGUF", "Mixtral"),
+    ("Qwen3 30B A3B GGUF", "Qwen3 A3B"),
+    ("Qwen3 235B A22B GGUF", "Qwen3 A22B"),
+];
+
+#[derive(Deserialize)]
+struct HfSibling {
+    rfilename: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct HfModel {
+    id: String,
+    #[serde(default)]
+    siblings: Vec<HfSibling>,
+}
+
+fn parse_params(lower: &str) -> f64 {
+    // "8x7B" style MoE names are counted as 8 experts of 7B. Only a digit-x-digit
+    // pattern counts, so the `x` in "mixtral" cannot hijack the parser.
+    let bytes = lower.as_bytes();
+    for index in 1..bytes.len().saturating_sub(1) {
+        if bytes[index] != b'x' || !bytes[index - 1].is_ascii_digit() || !bytes[index + 1].is_ascii_digit()
+        {
+            continue;
+        }
+        let left: String = lower[..index]
+            .chars()
+            .rev()
+            .take_while(|character| character.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let right: String = lower[index + 1..]
+            .chars()
+            .take_while(|character| character.is_ascii_digit() || *character == '.')
+            .collect();
+        if let (Ok(experts), Ok(size)) = (left.parse::<f64>(), right.parse::<f64>()) {
+            if experts > 1.0 && size > 0.0 {
+                return experts * size;
+            }
+        }
+    }
+    let mut best = 0.0;
+    for (index, character) in lower.char_indices() {
+        if !character.is_ascii_digit() {
+            continue;
+        }
+        // Skip the tail of a decimal or of a larger number: 2.5B must not
+        // become 5B.
+        if index > 0 && (bytes[index - 1].is_ascii_digit() || bytes[index - 1] == b'.') {
+            continue;
+        }
+        // Skip the active-parameter suffix of MoE names such as A3B.
+        if index > 0 && bytes[index - 1] == b'a' {
+            continue;
+        }
+        let rest = &lower[index..];
+        let number: String = rest
+            .chars()
+            .take_while(|value| value.is_ascii_digit() || *value == '.')
+            .collect();
+        if let Ok(value) = number.parse::<f64>() {
+            let suffix = rest[number.len()..].chars().next();
+            let absolute = match suffix {
+                Some('b') => value,
+                Some('m') => value / 1000.0,
+                _ => continue,
+            };
+            if absolute > best {
+                best = absolute;
+            }
+        }
+    }
+    best
+}
+
+fn active_params(lower: &str) -> Option<String> {
+    let bytes = lower.as_bytes();
+    for (index, character) in lower.char_indices() {
+        if character != 'a' || index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_digit() {
+            continue;
+        }
+        let rest = &lower[index + 1..];
+        let number: String = rest
+            .chars()
+            .take_while(|value| value.is_ascii_digit() || *value == '.')
+            .collect();
+        if rest[number.len()..].starts_with('b') && !number.is_empty() {
+            return Some(format!("{number}B"));
+        }
+    }
+    None
+}
+
+fn is_moe(lower: &str) -> bool {
+    if lower.contains("moe")
+        || lower.contains("mixtral")
+        || lower.contains("8x7b")
+        || lower.contains("a3b")
+        || lower.contains("a2.7b")
+        || lower.contains("deepseek-v2")
+        || lower.contains("deepseek v2")
+    {
+        return true;
+    }
+    // Names such as Qwen3-235B-A22B or GLM-4.6-268B-A32B use the same
+    // "total / active" notation without the literal word MoE.
+    if let Some(active) = active_params(lower) {
+        let active_value: f64 = active.trim_end_matches('B').parse().unwrap_or(0.0);
+        let total = parse_params(lower);
+        if active_value > 0.0 && total > active_value * 1.5 {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_params(value: f64) -> String {
+    if (value - value.round()).abs() < 0.05 {
+        format!("{}B", value.round() as u64)
+    } else {
+        let text = format!("{value:.1}");
+        format!("{}B", text.trim_end_matches(".0"))
+    }
+}
+
+fn slug(text: &str) -> String {
+    let mut value: String = text
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while value.contains("--") {
+        value = value.replace("--", "-");
+    }
+    value.trim_matches('-').to_string()
+}
+
+/// Picks a single-file Q4 GGUF and returns its file name, preferred quant and
+/// the size reported by the API (0 when the API did not include it).
+fn pick_gguf(model: &HfModel) -> Option<(String, u64)> {
+    let mut best: Option<(u8, String, u64)> = None;
+    for sibling in &model.siblings {
+        let name = sibling.rfilename.as_str();
+        let lower = name.to_lowercase();
+        if !lower.ends_with(".gguf") || lower.contains("-of-") {
+            continue;
+        }
+        if ["q2", "q3", "q8", "f16", "bf16", "iq1", "iq2"]
+            .iter()
+            .any(|part| lower.contains(part))
+        {
+            continue;
+        }
+        let score = if lower.contains("q4_k_m") {
+            6
+        } else if lower.contains("q4_k_xl") {
+            5
+        } else if lower.contains("q4_k_s") {
+            4
+        } else if lower.contains("q4_0") {
+            3
+        } else if lower.contains("q5_k_m") {
+            2
+        } else {
+            1
+        };
+        if best.as_ref().map(|(current, _, _)| score > *current).unwrap_or(true) {
+            best = Some((score, name.to_string(), sibling.size));
+        }
+    }
+    best.map(|(_, name, size)| (name, size))
+}
+
+async fn remote_size(client: &reqwest::Client, url: &str) -> u64 {
+    if let Ok(response) = client
+        .head(url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        if let Some(length) = response.content_length() {
+            if length > 0 {
+                return length;
+            }
+        }
+    }
+    // Some CDNs answer HEAD without a length but accept a one-byte range.
+    if let Ok(response) = client
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        if let Some(range) = response
+            .headers()
+            .get("content-range")
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Some(total) = range.split('/').nth(1) {
+                if let Ok(value) = total.trim().parse::<u64>() {
+                    return value;
+                }
+            }
+        }
+    }
+    0
+}
+
+async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, String> {
+    let dense_capacity = hardware.ram_gb.max(hardware.total_vram_gb * 1.1);
+    let moe_capacity = (hardware.ram_gb + hardware.total_vram_gb * 0.9).max(dense_capacity);
+    let client = http_client()?;
+
+    let mut requests = Vec::new();
+    for (query, label) in TOOL_FAMILIES {
+        let client = client.clone();
+        let query = (*query).to_string();
+        let label = (*label).to_string();
+        requests.push(async move {
+            let response = client
+                .get("https://huggingface.co/api/models")
+                .query(&[
+                    ("search", query.as_str()),
+                    ("filter", "gguf"),
+                    ("sort", "downloads"),
+                    ("direction", "-1"),
+                    ("limit", "8"),
+                    ("full", "true"),
+                ])
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let models: Vec<HfModel> = response.json().await.ok()?;
+            Some((label, models))
+        });
+    }
+
+    let results = futures_util::future::join_all(requests).await;
+    let mut suggestions: Vec<ModelSuggestion> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for result in results.into_iter().flatten() {
+        let (label, models) = result;
+        for model in models.into_iter().take(4) {
+            let id_lower = model.id.to_lowercase();
+            if ["awq", "gptq", "mlx", "onnx", "imatrix", "lora"]
+                .iter()
+                .any(|part| id_lower.contains(part))
+            {
+                continue;
+            }
+            if [
+                "heretic",
+                "uncensor",
+                "abliterat",
+                "derestrict",
+                "nsfw",
+                "roleplay",
+                "thinking",
+                "reasoning",
+            ]
+            .iter()
+            .any(|part| id_lower.contains(part))
+            {
+                continue;
+            }
+            if id_lower.contains("base") && !id_lower.contains("instruct") && !id_lower.contains("chat") {
+                continue;
+            }
+            let Some((file, known_size)) = pick_gguf(&model) else {
+                continue;
+            };
+            let lower = format!("{} {}", id_lower, file.to_lowercase());
+            let params_value = parse_params(&lower);
+            if params_value <= 0.0 {
+                continue;
+            }
+            let moe = is_moe(&lower);
+            let active = if moe {
+                active_params(&lower).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let params = format_params(params_value);
+            let url = format!("https://huggingface.co/{}/resolve/main/{}", model.id, file);
+            let size_bytes = if known_size > 0 {
+                known_size
+            } else {
+                remote_size(&client, &url).await
+            };
+            let size_gb = if size_bytes > 0 {
+                (size_bytes as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0
+            } else {
+                (params_value * 0.65 * 10.0).round() / 10.0
+            };
+            let suggestion_id = format!("{}-{}-{}", slug(&model.id), slug(&params), if moe { "moe" } else { "dense" });
+            if seen.contains(&suggestion_id) {
+                continue;
+            }
+            seen.push(suggestion_id.clone());
+
+            let note = if moe {
+                format!(
+                    "Hugging Face: {label}. MoE — неактивные эксперты можно оставить в RAM, активные слои на GPU. Умеет вызывать инструменты."
+                )
+            } else {
+                format!("Hugging Face: {label}. Умеет вызывать инструменты через шаблон чата (--jinja).")
+            };
+            suggestions.push(ModelSuggestion {
+                id: suggestion_id,
+                name: format!("{label} {params}"),
+                params,
+                quant: "Q4".to_string(),
+                size_gb,
+                url,
+                note,
+                fits: size_gb + 2.0 <= if moe { moe_capacity } else { dense_capacity },
+                recommended: false,
+                moe,
+                active,
+                tool_support: true,
+            });
+        }
+    }
+
+    if suggestions.is_empty() {
+        return Err("Hugging Face не вернул подходящих GGUF".to_string());
+    }
+
+    // Keep the list short: the best fit per family plus a couple of MoE options.
+    suggestions.sort_by(|a, b| a.size_gb.total_cmp(&b.size_gb));
+    suggestions.dedup_by(|a, b| a.name == b.name);
+    let mut best_dense: Option<String> = None;
+    let mut best_moe: Option<String> = None;
+    for model in &suggestions {
+        if !model.fits {
+            continue;
+        }
+        if model.moe {
+            best_moe = Some(model.id.clone());
+        } else {
+            best_dense = Some(model.id.clone());
+        }
+    }
+    for model in suggestions.iter_mut() {
+        model.recommended = Some(&model.id) == best_dense.as_ref() || Some(&model.id) == best_moe.as_ref();
+    }
+    // Keep the recommended entries visible even on a long Hugging Face result.
+    suggestions.sort_by(|a, b| {
+        b.recommended
+            .cmp(&a.recommended)
+            .then(a.size_gb.total_cmp(&b.size_gb))
+    });
+    suggestions.truncate(16);
+    Ok(suggestions)
+}
+
+fn fallback_catalog(hardware: &HardwareInfo) -> Vec<ModelSuggestion> {
     // Dense models must fit into one memory pool. MoE models are different:
     // inactive experts can live in system RAM while active layers sit on the
     // GPU, so their budget is RAM + VRAM.
@@ -756,15 +1320,15 @@ fn build_catalog() -> Vec<ModelSuggestion> {
             "",
         ),
         (
-            "qwen1.5-moe-2.7b",
-            "Qwen1.5 MoE A2.7B Chat",
-            "14B",
+            "qwen3-30b-a3b",
+            "Qwen3 30B A3B",
+            "30B",
             "Q4_K_M",
-            8.8,
-            "https://huggingface.co/RichardErkhov/Qwen_-_Qwen1.5-MoE-A2.7B-Chat-gguf/resolve/main/Qwen1.5-MoE-A2.7B-Chat.Q4_K_M.gguf",
-            "MoE: 14B параметров, но всего 2.7B активны — быстро на слабой машине.",
+            17.3,
+            "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
+            "MoE: 3B активных параметров. Сильная модель для 16+ ГБ RAM/VRAM; выключи Reasoning.",
             true,
-            "2.7B",
+            "3B",
         ),
         (
             "deepseek-v2-lite",
@@ -776,17 +1340,6 @@ fn build_catalog() -> Vec<ModelSuggestion> {
             "MoE: 2.4B активных параметров, хороший русский; эксперты можно держать в RAM.",
             true,
             "2.4B",
-        ),
-        (
-            "qwen3-30b-a3b",
-            "Qwen3 30B A3B",
-            "30B",
-            "Q4_K_M",
-            17.3,
-            "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_K_M.gguf",
-            "MoE: 3B активных параметров. Сильная модель для 16+ ГБ RAM/VRAM; выключи Reasoning.",
-            true,
-            "3B",
         ),
         (
             "mixtral-8x7b",
@@ -824,6 +1377,7 @@ fn build_catalog() -> Vec<ModelSuggestion> {
                 recommended: best == Some(id),
                 moe,
                 active: active.to_string(),
+                tool_support: true,
             },
         )
         .collect()
@@ -905,6 +1459,7 @@ fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn engine_start(
     app: AppHandle,
@@ -912,23 +1467,55 @@ pub async fn engine_start(
     model_path: String,
     port: u16,
     context: u32,
-    gpu_layers: u32,
+    gpu_layers: i32,
+    cpu_moe: Option<String>,
+    cpu_moe_layers: Option<u32>,
+    tensor_split: Option<String>,
+    flash_attn: Option<bool>,
+    kv_offload: Option<bool>,
+    threads: Option<u32>,
+    no_mmap: Option<bool>,
+    extra_args: Option<String>,
 ) -> Result<String, String> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        start_server(&handle, engine, model_path, port, context, gpu_layers)
+        start_server(
+            &handle,
+            engine,
+            model_path,
+            port,
+            context,
+            gpu_layers,
+            cpu_moe,
+            cpu_moe_layers,
+            tensor_split,
+            flash_attn,
+            kv_offload,
+            threads,
+            no_mmap,
+            extra_args,
+        )
     })
     .await
     .map_err(|error| format!("Запуск сервера: {error}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_server(
     app: &AppHandle,
     engine: String,
     model_path: String,
     port: u16,
     context: u32,
-    gpu_layers: u32,
+    gpu_layers: i32,
+    cpu_moe: Option<String>,
+    cpu_moe_layers: Option<u32>,
+    tensor_split: Option<String>,
+    flash_attn: Option<bool>,
+    kv_offload: Option<bool>,
+    threads: Option<u32>,
+    no_mmap: Option<bool>,
+    extra_args: Option<String>,
 ) -> Result<String, String> {
     let state = app.state::<EngineState>();
     let mut guard = state.0.lock().map_err(|_| "Движок занят".to_string())?;
@@ -948,21 +1535,56 @@ fn start_server(
     let log = File::create(&log_path).map_err(|error| error.to_string())?;
     let log_err = log.try_clone().map_err(|error| error.to_string())?;
 
+    // Every flag below is optional: llama.cpp/i_llama.cpp builds differ, so a
+    // user can switch off an option that its build does not understand.
+    let mut args: Vec<String> = vec![
+        "-m".into(),
+        model_path.clone(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "-c".into(),
+        context.to_string(),
+        "-ngl".into(),
+        gpu_layers.to_string(),
+        "--jinja".into(),
+    ];
+    match cpu_moe.as_deref() {
+        Some("all") => args.push("--cpu-moe".into()),
+        Some("layers") => {
+            let layers = cpu_moe_layers.unwrap_or(0);
+            if layers > 0 {
+                args.push("--n-cpu-moe".into());
+                args.push(layers.to_string());
+            }
+        }
+        _ => {}
+    }
+    if let Some(split) = tensor_split.filter(|value| !value.trim().is_empty()) {
+        args.push("--tensor-split".into());
+        args.push(split.trim().to_string());
+    }
+    if flash_attn.unwrap_or(false) {
+        args.push("-fa".into());
+    }
+    if kv_offload == Some(false) {
+        args.push("--no-kv-offload".into());
+    }
+    if let Some(count) = threads.filter(|value| *value > 0) {
+        args.push("-t".into());
+        args.push(count.to_string());
+    }
+    if no_mmap.unwrap_or(false) {
+        args.push("--no-mmap".into());
+    }
+    if let Some(extra) = extra_args.filter(|value| !value.trim().is_empty()) {
+        args.extend(extra.split_whitespace().map(str::to_string));
+    }
+
     let mut command = Command::new(&server);
     command
-        .args([
-            "-m",
-            &model_path,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "-c",
-            &context.to_string(),
-            "-ngl",
-            &gpu_layers.to_string(),
-            "--jinja",
-        ])
+        .args(&args)
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
         .stdin(Stdio::null());
@@ -980,7 +1602,7 @@ fn start_server(
 
     // Wait for the HTTP port: the caller adds the provider right after this and
     // would otherwise hit a dead port for the first few seconds.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -995,7 +1617,7 @@ fn start_server(
     if !ready {
         let _ = child.kill();
         return Err(format!(
-            "llama-server не поднялся за 60 секунд. Лог: {}",
+            "llama-server не поднялся за 120 секунд. Лог: {}",
             log_path.display()
         ));
     }
@@ -1030,3 +1652,4 @@ pub fn engine_status(state: State<'_, EngineState>) -> Option<BTreeMap<String, S
     map.insert("port".to_string(), handle.port.to_string());
     Some(map)
 }
+
