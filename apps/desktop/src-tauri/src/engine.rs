@@ -601,31 +601,39 @@ pub async fn engine_install(app: AppHandle, engine: String) -> Result<EngineInfo
 }
 
 #[tauri::command]
-pub fn engine_info(app: AppHandle, state: State<'_, EngineState>, engine: String) -> EngineInfo {
-    let running = state
-        .0
-        .lock()
-        .ok()
-        .and_then(|guard| {
-            guard
-                .as_ref()
-                .filter(|handle| handle.engine == engine)
-                .map(|handle| handle.port)
-        });
-    let path = engine_server(&app, &engine);
-    EngineInfo {
+pub async fn engine_info(
+    app: AppHandle,
+    state: State<'_, EngineState>,
+    engine: String,
+) -> Result<EngineInfo, String> {
+    let running = state.0.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .filter(|handle| handle.engine == engine)
+            .map(|handle| handle.port)
+    });
+
+    // Scanning a source-built runtime can touch thousands of files, so keep it
+    // away from the UI thread (the settings tab must not freeze on open).
+    let scan_app = app.clone();
+    let scan_engine = engine.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || engine_server(&scan_app, &scan_engine))
+        .await
+        .map_err(|error| format!("Поиск движка: {error}"))?;
+
+    Ok(EngineInfo {
         engine,
         installed: path.is_some(),
         path: path.map(|value| value.to_string_lossy().to_string()),
         running: running.is_some(),
         port: running,
-    }
+    })
 }
 
 /// Removes an installed runtime, stopping its server first. Model files and
 /// campaigns are untouched.
 #[tauri::command]
-pub fn engine_delete(
+pub async fn engine_delete(
     app: AppHandle,
     state: State<'_, EngineState>,
     engine: String,
@@ -642,12 +650,17 @@ pub fn engine_delete(
             }
         }
     }
-    if let Some(root) = engine_root(&app, &engine) {
-        if root.exists() {
-            std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+    let root = engine_root(&app, &engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(root) = root {
+            if root.exists() {
+                std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Удаление движка: {error}"))?
 }
 
 #[tauri::command]
@@ -876,13 +889,16 @@ pub fn model_list(app: AppHandle) -> Vec<LocalModel> {
 }
 
 #[tauri::command]
-pub fn model_delete(app: AppHandle, file: String) -> Result<(), String> {
-    let directory = models_dir(&app)?;
-    let path = directory.join(file);
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|error| error.to_string())?;
-    }
-    Ok(())
+pub async fn model_delete(app: AppHandle, file: String) -> Result<(), String> {
+    let path = models_dir(&app)?.join(file);
+    tauri::async_runtime::spawn_blocking(move || {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Удаление модели: {error}"))?
 }
 
 fn port_free(port: u16) -> bool {
