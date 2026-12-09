@@ -72,6 +72,14 @@ export interface ModelSuggestion {
   uncensored: boolean
 }
 
+export interface CatalogPage {
+  models: ModelSuggestion[]
+  page: number
+  pageCount: number
+  total: number
+  live: boolean
+}
+
 export interface LocalModel {
   file: string
   path: string
@@ -119,13 +127,16 @@ export interface ModelSearchOptions {
   query?: string
   page?: number
   includeUncensored?: boolean
+  /** Re-scan Hugging Face and rebuild the cached multi-page list. */
+  refresh?: boolean
 }
 
-export async function modelSearch(options: ModelSearchOptions = {}): Promise<ModelSuggestion[]> {
-  return invoke<ModelSuggestion[]>('model_search', {
+export async function modelSearch(options: ModelSearchOptions = {}): Promise<CatalogPage> {
+  return invoke<CatalogPage>('model_search', {
     query: options.query ?? null,
     page: options.page ?? 0,
     includeUncensored: options.includeUncensored ?? false,
+    refresh: options.refresh ?? false,
   })
 }
 

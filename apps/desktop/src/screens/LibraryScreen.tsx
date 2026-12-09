@@ -13,6 +13,7 @@ interface LibraryScreenProps {
   onNew: () => void
   onImport: () => void
   onDeleteCampaign: (campaign: CampaignSummary) => void
+  onCopyCampaign: (campaign: CampaignSummary) => void
   onDeleteBook: (book: BookSummary) => void
   onProfileBook: (book: BookSummary) => void
   busy: string | null
@@ -33,6 +34,7 @@ export function LibraryScreen({
   onNew,
   onImport,
   onDeleteCampaign,
+  onCopyCampaign,
   onDeleteBook,
   onProfileBook,
   busy,
@@ -113,6 +115,15 @@ export function LibraryScreen({
                       <span aria-hidden="true">→</span>
                     </span>
                   </div>
+                </button>
+                <button
+                  type="button"
+                  className="card-delete card-action--copy"
+                  title={t('library.copySetup')}
+                  aria-label={t('library.copySetup')}
+                  onClick={() => onCopyCampaign(campaign)}
+                >
+                  <Icon name="copy" size={13} />
                 </button>
                 <button
                   type="button"

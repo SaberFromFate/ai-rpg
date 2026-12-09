@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
-import { createInitialState, DEFAULT_MODULES, type Choice, type GameState, type ToolModules } from '@airpg/core'
+import { createInitialState, DEFAULT_MODULES, type CharacterBio, type Choice, type GameState, type ToolModules } from '@airpg/core'
 import { activeProvider } from '../lib/engine'
 import { loadProviders, type ProviderSettings } from '../lib/providers'
 import { extractBookProfile, generateCharacter, generateOpening } from '../lib/bookProfile'
@@ -51,6 +51,15 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [editorOpen, setEditorOpen] = useState(false)
   const [role, setRole] = useState('')
   const [bio, setBio] = useState('')
+  const [gender, setGender] = useState('')
+  const [race, setRace] = useState('')
+  const [className, setClassName] = useState('')
+  const [age, setAge] = useState('')
+  const [appearance, setAppearance] = useState('')
+  const [personality, setPersonality] = useState('')
+  const [background, setBackground] = useState('')
+  const [goal, setGoal] = useState('')
+  const [traits, setTraits] = useState('')
   const [level, setLevel] = useState(1)
   const [hp, setHp] = useState(12)
   const [maxHp, setMaxHp] = useState(12)
@@ -126,6 +135,29 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       .slice(0, 12)
       .map((item) => ({ name: item, quantity: 1 }))
 
+  const characterProfile = (): CharacterBio | undefined => {
+    const profile: CharacterBio = {}
+    const add = (key: keyof CharacterBio, value: string) => {
+      const trimmed = value.trim()
+      if (trimmed) (profile as Record<string, unknown>)[key] = trimmed
+    }
+    add('gender', gender)
+    add('race', race)
+    add('className', className)
+    add('age', age)
+    add('appearance', appearance)
+    add('personality', personality)
+    add('background', background)
+    add('goal', goal)
+    const traitList = traits
+      .split(/[,;\n]+/)
+      .map((trait) => trait.trim())
+      .filter(Boolean)
+      .slice(0, 12)
+    if (traitList.length > 0) profile.traits = traitList
+    return Object.keys(profile).length > 0 ? profile : undefined
+  }
+
   const generateHero = async () => {
     const provider = modelProvider
     if (!provider) {
@@ -159,6 +191,15 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       if (charMode === 'custom' && !name.trim()) setName(generated.name)
       setRole(generated.role)
       setBio(generated.bio)
+      setGender(generated.profile.gender ?? '')
+      setRace(generated.profile.race ?? '')
+      setClassName(generated.profile.className ?? '')
+      setAge(generated.profile.age ?? '')
+      setAppearance(generated.profile.appearance ?? '')
+      setPersonality(generated.profile.personality ?? '')
+      setBackground(generated.profile.background ?? '')
+      setGoal(generated.profile.goal ?? '')
+      setTraits((generated.profile.traits ?? []).join(', '))
       setLevel(generated.level)
       setHp(generated.hp)
       setMaxHp(generated.maxHp)
@@ -343,6 +384,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
           ...baseCharacter,
           name: playerName,
           ...(editorOpen && bio.trim() ? { bio: bio.trim() } : {}),
+          ...(editorOpen && characterProfile() ? { profile: characterProfile() } : {}),
           level: editorOpen ? clamp(level, 1, 20) : baseCharacter.level,
           hp: finalHp,
           maxHp: finalMaxHp,
@@ -377,7 +419,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
 
   return (
     <div className="modal" role="dialog" aria-modal="true" aria-label={t('campaign.title')}>
-      <div className="modal__backdrop" onClick={onClose} />
+      <div className="modal__backdrop" />
       <div className="modal__card">
         <header className="modal__head">
           <h2 className="modal__title">{t('campaign.title')}</h2>
@@ -736,6 +778,88 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
                     value={bio}
                     placeholder={t('campaign.character.bioPlaceholder')}
                     onChange={(event) => setBio(event.target.value)}
+                  />
+                </div>
+
+                <div className="field-grid">
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-gender">
+                      {t('campaign.character.gender')}
+                    </label>
+                    <input
+                      id="campaign-editor-gender"
+                      className="input"
+                      value={gender}
+                      onChange={(event) => setGender(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-race">
+                      {t('campaign.character.race')}
+                    </label>
+                    <input
+                      id="campaign-editor-race"
+                      className="input"
+                      value={race}
+                      onChange={(event) => setRace(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-class">
+                      {t('campaign.character.className')}
+                    </label>
+                    <input
+                      id="campaign-editor-class"
+                      className="input"
+                      value={className}
+                      onChange={(event) => setClassName(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-age">
+                      {t('campaign.character.age')}
+                    </label>
+                    <input
+                      id="campaign-editor-age"
+                      className="input"
+                      value={age}
+                      onChange={(event) => setAge(event.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {(
+                  [
+                    ['appearance', appearance, setAppearance, 'campaign.character.appearance'],
+                    ['personality', personality, setPersonality, 'campaign.character.personality'],
+                    ['background', background, setBackground, 'campaign.character.background'],
+                    ['goal', goal, setGoal, 'campaign.character.goal'],
+                  ] as const
+                ).map(([id, value, setValue, label]) => (
+                  <div className="field" key={id}>
+                    <label className="field__label" htmlFor={`campaign-editor-${id}`}>
+                      {t(label)}
+                    </label>
+                    <textarea
+                      id={`campaign-editor-${id}`}
+                      className="input input--area"
+                      rows={2}
+                      value={value}
+                      onChange={(event) => setValue(event.target.value)}
+                    />
+                  </div>
+                ))}
+
+                <div className="field">
+                  <label className="field__label" htmlFor="campaign-editor-traits">
+                    {t('campaign.character.traits')}
+                  </label>
+                  <input
+                    id="campaign-editor-traits"
+                    className="input"
+                    value={traits}
+                    placeholder={t('campaign.character.traitsPlaceholder')}
+                    onChange={(event) => setTraits(event.target.value)}
                   />
                 </div>
 

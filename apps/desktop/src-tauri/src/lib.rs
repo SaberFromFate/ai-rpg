@@ -22,7 +22,7 @@ pub fn run() {
         );
 
     // Desktop-only plugins: single-instance, window-state and auto-update do
-    // not exist on Android/iOS.
+    // not exist on Android.
     #[cfg(desktop)]
     {
         builder = builder
@@ -110,6 +110,7 @@ pub fn run() {
             store::campaign_delete,
             store::turn_append,
             store::turn_delete_last,
+            store::campaign_rewind,
             engine::hardware_info,
             engine::engine_install,
             engine::engine_info,

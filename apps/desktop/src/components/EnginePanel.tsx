@@ -41,6 +41,7 @@ import {
   subscribeDownloads,
   type DownloadEntry,
 } from '../lib/downloads'
+import type { CatalogPage } from '../lib/localEngine'
 import {
   DEFAULT_PROVIDER,
   loadProviders,
@@ -72,8 +73,8 @@ interface Baseline {
  */
 let baselineCache: Baseline | null = null
 let baselineRequest: Promise<Baseline> | null = null
-let catalogCache: ModelSuggestion[] | null = null
-let catalogRequest: Promise<ModelSuggestion[]> | null = null
+let catalogCache: CatalogPage | null = null
+let catalogRequest: Promise<CatalogPage> | null = null
 
 async function readBaseline(): Promise<Baseline> {
   const [hardware, llama, models, running] = await Promise.all([
@@ -86,22 +87,22 @@ async function readBaseline(): Promise<Baseline> {
     at: Date.now(),
     hardware,
     engines: { llama },
-    catalog: catalogCache ?? [],
+    catalog: catalogCache?.models ?? [],
     models,
     running,
   }
 }
 
 /** The Hugging Face search is slow; never keep the hardware panel waiting on it. */
-function loadCatalog(force = false): Promise<ModelSuggestion[]> {
+function loadCatalog(force = false): Promise<CatalogPage> {
   if (!force && catalogCache) return Promise.resolve(catalogCache)
   if (!catalogRequest) {
-    catalogRequest = modelSearch({ page: 0, includeUncensored: true })
-      .then((list) => {
-        catalogCache = list
-        if (baselineCache) baselineCache = { ...baselineCache, catalog: list }
+    catalogRequest = modelSearch({ page: 0, includeUncensored: true, refresh: force })
+      .then((page) => {
+        catalogCache = page
+        if (baselineCache) baselineCache = { ...baselineCache, catalog: page.models }
         catalogRequest = null
-        return list
+        return page
       })
       .catch((error: unknown) => {
         catalogRequest = null
@@ -184,7 +185,12 @@ export function EnginePanel({ t }: EnginePanelProps) {
   const [engines, setEngines] = useState<Record<EngineKey, EngineInfo | null>>(
     cached?.engines ?? { llama: null },
   )
-  const [catalog, setCatalog] = useState<ModelSuggestion[]>(cached?.catalog ?? catalogCache ?? [])
+  const [catalog, setCatalog] = useState<ModelSuggestion[]>(cached?.catalog ?? catalogCache?.models ?? [])
+  const [catalogMeta, setCatalogMeta] = useState<{ page: number; pageCount: number; total: number }>(
+    catalogCache
+      ? { page: catalogCache.page, pageCount: catalogCache.pageCount, total: catalogCache.total }
+      : { page: 0, pageCount: 1, total: 0 },
+  )
   const [models, setModels] = useState<LocalModel[]>(cached?.models ?? [])
   const [busy, setBusy] = useState<Busy>(null)
   const [status, setStatus] = useState<string | null>(null)
@@ -197,7 +203,7 @@ export function EnginePanel({ t }: EnginePanelProps) {
   )
   const [updateInfo, setUpdateInfo] = useState<EngineUpdateInfo | null>(null)
   const [catalogLoaded, setCatalogLoaded] = useState(
-    Boolean((cached?.catalog.length ?? 0) || (catalogCache?.length ?? 0)),
+    Boolean((cached?.catalog.length ?? 0) || (catalogCache?.models.length ?? 0)),
   )
   const [options, setOptions] = useState<EngineLaunchOptions>(() => loadLaunchOptions())
   const [variant, setVariant] = useState<EngineVariant>('auto')
@@ -206,7 +212,6 @@ export function EnginePanel({ t }: EnginePanelProps) {
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [includeUncensored, setIncludeUncensored] = useState(true)
-  const [catalogPage, setCatalogPage] = useState(0)
   const [catalogBusy, setCatalogBusy] = useState(false)
   const handled = useRef(new Set<string>())
 
@@ -241,9 +246,10 @@ export function EnginePanel({ t }: EnginePanelProps) {
       })
 
     void loadCatalog()
-      .then((list) => {
+      .then((page) => {
         if (cancelled) return
-        setCatalog(list)
+        setCatalog(page.models)
+        setCatalogMeta({ page: page.page, pageCount: page.pageCount, total: page.total })
         setCatalogLoaded(true)
       })
       .catch((reason: unknown) => {
@@ -378,21 +384,26 @@ export function EnginePanel({ t }: EnginePanelProps) {
     }
   }
 
+  const applyCatalogPage = (page: CatalogPage) => {
+    setCatalog(page.models)
+    setCatalogMeta({ page: page.page, pageCount: page.pageCount, total: page.total })
+    setCatalogLoaded(true)
+    catalogCache = page
+    syncCache({ catalog: page.models })
+  }
+
   const refreshModels = async () => {
     setBusy('catalog')
     setCatalogBusy(true)
     setError(null)
     try {
-      const [list, local] = await Promise.all([
-        modelSearch({ query: searchQuery, page: 0, includeUncensored }),
+      const [page, local] = await Promise.all([
+        modelSearch({ query: searchQuery, page: 0, includeUncensored, refresh: true }),
         modelList(),
       ])
-      setCatalog(list)
-      setCatalogPage(0)
-      setCatalogLoaded(true)
+      applyCatalogPage(page)
       setModels(local)
-      catalogCache = list
-      syncCache({ catalog: list, models: local })
+      syncCache({ catalog: page.models, models: local })
       setSelectedModel((current) => current ?? local[0]?.path ?? null)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
@@ -408,12 +419,8 @@ export function EnginePanel({ t }: EnginePanelProps) {
     setCatalogBusy(true)
     setError(null)
     try {
-      const list = await modelSearch({ query, page: 0, includeUncensored })
-      setCatalog(list)
-      setCatalogPage(0)
-      setCatalogLoaded(true)
-      catalogCache = list
-      syncCache({ catalog: list })
+      const page = await modelSearch({ query, page: 0, includeUncensored })
+      applyCatalogPage(page)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
@@ -422,24 +429,17 @@ export function EnginePanel({ t }: EnginePanelProps) {
     }
   }
 
-  const loadMore = async () => {
+  const goToCatalogPage = async (next: number) => {
+    if (catalogBusy || next < 0 || next >= catalogMeta.pageCount) return
     setCatalogBusy(true)
     setError(null)
     try {
-      const next = catalogPage + 1
-      const list = await modelSearch({
+      const page = await modelSearch({
         query: searchQuery,
         page: next,
         includeUncensored,
       })
-      setCatalog((current) => {
-        const seen = new Set(current.map((item) => item.id))
-        const merged = [...current, ...list.filter((item) => !seen.has(item.id))]
-        catalogCache = merged
-        syncCache({ catalog: merged })
-        return merged
-      })
-      setCatalogPage(next)
+      applyCatalogPage(page)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
@@ -932,16 +932,25 @@ export function EnginePanel({ t }: EnginePanelProps) {
           </ul>
         )}
         <div className="settings__row">
+          <Button
+            variant="ghost"
+            onClick={() => void goToCatalogPage(catalogMeta.page - 1)}
+            disabled={catalogBusy || catalogMeta.page <= 0}
+          >
+            {t('engine.pagePrev')}
+          </Button>
           <span className="value">
-            {t('engine.page', { page: catalogPage + 1, count: catalog.length })}
+            {t('engine.pageOf', { page: catalogMeta.page + 1, count: catalogMeta.pageCount })}
+            {' · '}
+            {t('engine.pageTotal', { count: catalogMeta.total })}
           </span>
           <span className="form__spacer" />
           <Button
             variant="ghost"
-            onClick={() => void loadMore()}
-            disabled={catalogBusy || catalog.length === 0}
+            onClick={() => void goToCatalogPage(catalogMeta.page + 1)}
+            disabled={catalogBusy || catalogMeta.page + 1 >= catalogMeta.pageCount}
           >
-            {catalogBusy ? t('engine.loading') : t('engine.more')}
+            {catalogBusy ? t('engine.loading') : t('engine.pageNext')}
           </Button>
         </div>
       </Panel>

@@ -78,7 +78,7 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
 
   // Running a local llama.cpp server is a desktop feature; Android has no
   // usable process API for it, so the tab is hidden there.
-  const mobile = platform?.os === 'android' || platform?.os === 'ios'
+  const mobile = platform?.os === 'android'
   const tabs = mobile ? TABS.filter((entry) => entry.id !== 'engine') : TABS
 
   return (
@@ -309,7 +309,7 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 <dl className="about__rows">
                   <div className="about__row">
                     <dt>{t('settings.about.version')}</dt>
-                    <dd>{platform?.version ?? '0.3.4'}</dd>
+                    <dd>{platform?.version ?? '0.3.5'}</dd>
                   </div>
                   <div className="about__row">
                     <dt>{t('settings.about.platform')}</dt>

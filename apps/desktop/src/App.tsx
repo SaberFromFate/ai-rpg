@@ -74,7 +74,7 @@ export function App() {
 
   const t = useMemo(() => createTranslator(preferences.locale), [preferences.locale])
   const isMac = platform?.os === 'macos'
-  const isMobile = platform?.os === 'android' || platform?.os === 'ios'
+  const isMobile = platform?.os === 'android'
 
   const reloadLibrary = useCallback(async () => {
     try {
@@ -193,8 +193,57 @@ export function App() {
     setScreen('reader')
   }, [])
 
-  const removeCampaign = useCallback(
+  /** Copies the initial conditions of a campaign, without any turns. */
+  const copyCampaign = useCallback(
     async (campaign: CampaignSummary) => {
+      const mode =
+        campaign.mode === 'book'
+          ? `${t('library.mode.book')} — ${
+              campaign.bookMode === 'universe'
+                ? t('campaign.bookMode.universe')
+                : t('campaign.bookMode.plot')
+            }`
+          : t('library.mode.original')
+      const cast = campaign.cast
+        .map(
+          (member) =>
+            `- ${member.name}${member.role ? ` — ${member.role}` : ''}${member.player ? ` (${t('game.copyPlayer')})` : ''}` +
+            `${member.replaces ? ` [${t('game.copyReplaces')}: ${member.replaces}]` : ''}` +
+            `${member.description ? `\n  ${member.description}` : ''}`,
+        )
+        .join('\n')
+      const body = [
+        `# ${campaign.title}`,
+        `${t('game.copyMode')}: ${mode}`,
+        campaign.bookTitle ? `${t('game.copyBook')}: ${campaign.bookTitle}` : '',
+        campaign.mode === 'book'
+          ? `${t('game.copyAdherence')}: ${Math.round((campaign.bookAdherence ?? 0) * 100)}%`
+          : '',
+        campaign.premise ? `\n## ${t('game.copyPremise')}\n${campaign.premise}` : '',
+        cast ? `\n## ${t('game.copyCast')}\n${cast}` : '',
+        campaign.opening ? `\n## ${t('game.copyOpening')}\n${campaign.opening}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+
+      try {
+        await navigator.clipboard.writeText(body)
+      } catch {
+        const area = document.createElement('textarea')
+        area.value = body
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        document.execCommand('copy')
+        area.remove()
+      }
+      setToast(t('library.copySetupDone'))
+    },
+    [t],
+  )
+
+  const removeCampaign = useCallback(    async (campaign: CampaignSummary) => {
       const ok = await askConfirm(t('library.deleteCampaignConfirm', { title: campaign.title }), t('common.delete'))
       if (!ok) return
       try {
@@ -248,11 +297,18 @@ export function App() {
           setToast(t('toast.rewind'))
           break
         case 'proceed':
-          setToast(t('toast.proceed'))
+          if (screen === 'game') {
+            window.dispatchEvent(new CustomEvent('airpg:proceed'))
+          } else {
+            setToast(t('toast.proceed'))
+          }
           break
-        case 'copy_setup':
-          window.dispatchEvent(new CustomEvent('airpg:copy-setup'))
+        case 'copy_setup': {
+          const campaign = snapshot.campaigns.find((item) => item.id === activeCampaign)
+          if (campaign) void copyCampaign(campaign)
+          else setToast(t('game.copySetupDone'))
           break
+        }
         case 'theme_dark':
           update({ theme: 'dark' })
           break
@@ -297,7 +353,7 @@ export function App() {
           break
       }
     },
-    [importBooks, preferences.fullscreen, t, update],
+    [activeCampaign, copyCampaign, importBooks, preferences.fullscreen, screen, snapshot.campaigns, t, update],
   )
 
   useEffect(() => {
@@ -413,6 +469,7 @@ export function App() {
               onNew={() => setNewCampaignOpen(true)}
               onImport={() => void importBooks()}
               onDeleteCampaign={(campaign) => void removeCampaign(campaign)}
+              onCopyCampaign={(campaign) => void copyCampaign(campaign)}
               onDeleteBook={(book) => void removeBook(book)}
               onProfileBook={(book) => void profileBook(book)}
               busy={busy}

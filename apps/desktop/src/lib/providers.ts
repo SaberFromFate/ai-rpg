@@ -10,6 +10,8 @@ export interface ProviderSettings {
   model: string
   temperature: number
   maxTokens: number
+  /** Context window of the model, in tokens; used by the game window meter. */
+  contextWindow: number
   /** `null` means "not probed yet". */
   supportsTools: boolean | null
   /** Send `chat_template_kwargs.enable_thinking = false` (Qwen3-style models). */
@@ -24,6 +26,7 @@ export const DEFAULT_PROVIDER: Omit<ProviderSettings, 'id'> = {
   model: '',
   temperature: 0.9,
   maxTokens: 2048,
+  contextWindow: 32768,
   supportsTools: null,
   disableThinking: false,
 }
@@ -52,6 +55,10 @@ function sanitize(value: unknown): ProviderSettings | null {
     model,
     temperature: typeof record.temperature === 'number' ? record.temperature : 0.9,
     maxTokens: typeof record.maxTokens === 'number' ? record.maxTokens : 2048,
+    contextWindow:
+      typeof record.contextWindow === 'number' && record.contextWindow > 0
+        ? Math.round(record.contextWindow)
+        : 32768,
     supportsTools: typeof record.supportsTools === 'boolean' ? record.supportsTools : null,
     disableThinking: record.disableThinking === true,
   }

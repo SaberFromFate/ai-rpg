@@ -404,31 +404,90 @@ fn with_auth(request: reqwest::RequestBuilder, api_key: &Option<String>) -> reqw
 #[tauri::command]
 pub async fn provider_list_models(base_url: String, api_key: Option<String>) -> Result<Vec<String>, String> {
     let base = normalize_base(&base_url)?;
-    let response = with_auth(client()?.get(format!("{base}/models")), &api_key)
-        .send()
-        .await
-        .map_err(|error| format!("Не удалось подключиться к {base}: {error}"))?;
+    let http = client()?;
 
-    let status = response.status();
-    let body = response.text().await.map_err(|error| error.to_string())?;
+    // Providers disagree on the listing shape and on pagination: some return
+    // every model at once, some cap the response at 20–50 and expose `has_more`
+    // or page numbers. Ask for a large page and walk a few pages, stopping as
+    // soon as a page adds nothing. Unknown query parameters are ignored by
+    // OpenAI-compatible servers, so this is safe for them.
+    let mut models: Vec<String> = Vec::new();
+    let mut seen_pages: Vec<String> = Vec::new();
+    let mut last_body = String::new();
+    let mut empty_pages = 0u32;
 
-    if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), truncate(&body)));
+    // Step 0 asks for the plain list; steps 1..8 add `page=N`. This covers both
+    // 1-based and 0-based pagination without assuming which one the server uses.
+    for step in 0..=8u32 {
+        let page_text = step.to_string();
+        let mut request = http.get(format!("{base}/models")).query(&[("limit", "1000")]);
+        if step > 0 {
+            request = request.query(&[("page", page_text.as_str())]);
+        }
+        let response = with_auth(request, &api_key).send().await;
+
+        let response = match response {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response) => {
+                // Some servers reject unknown query parameters. Fall back to
+                // the plain endpoint once, then stop paging.
+                if step == 0 {
+                    let plain = with_auth(http.get(format!("{base}/models")), &api_key)
+                        .send()
+                        .await
+                        .map_err(|error| format!("Не удалось подключиться к {base}: {error}"))?;
+                    let status = plain.status();
+                    let body = plain.text().await.map_err(|error| error.to_string())?;
+                    if !status.is_success() {
+                        return Err(format!("HTTP {}: {}", status.as_u16(), truncate(&body)));
+                    }
+                    let value: Value = serde_json::from_str(&body).map_err(|error| {
+                        format!("Ответ не похож на JSON: {error}. Начало: {}", truncate(&body))
+                    })?;
+                    models.extend(extract_model_ids(&value));
+                    last_body = body;
+                    break;
+                }
+                let status = response.status();
+                let body = response.text().await.map_err(|error| error.to_string())?;
+                return Err(format!("HTTP {}: {}", status.as_u16(), truncate(&body)));
+            }
+            Err(error) => {
+                return Err(format!("Не удалось подключиться к {base}: {error}"));
+            }
+        };
+
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|error| format!("Ответ не похож на JSON: {error}. Начало: {}", truncate(&body)))?;
+
+        let page_ids = extract_model_ids(&value);
+        let signature = page_ids.join("\u{1f}");
+        let added = {
+            let before = models.len();
+            for id in &page_ids {
+                if !models.contains(id) {
+                    models.push(id.clone());
+                }
+            }
+            models.len() > before
+        };
+
+        last_body = body;
+        let repeated = page_ids.is_empty() || seen_pages.contains(&signature);
+        if !repeated {
+            seen_pages.push(signature);
+        }
+        if added {
+            empty_pages = 0;
+        } else {
+            empty_pages += 1;
+        }
+        // Two consecutive pages with nothing new mean the pagination ended.
+        if empty_pages >= 2 {
+            break;
+        }
     }
-
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|error| format!("Ответ не похож на JSON: {error}. Начало: {}", truncate(&body)))?;
-
-    let mut models: Vec<String> = value
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
 
     models.sort();
     models.dedup();
@@ -436,11 +495,43 @@ pub async fn provider_list_models(base_url: String, api_key: Option<String>) -> 
     if models.is_empty() {
         return Err(format!(
             "Сервер ответил, но моделей в ответе нет. Начало ответа: {}",
-            truncate(&body)
+            truncate(&last_body)
         ));
     }
 
     Ok(models)
+}
+
+/// Extracts identifiers from the listing shapes used in the wild: `data[]`,
+/// `models[]`, `items[]`, a bare array, and objects nested under `id`/`name`.
+fn extract_model_ids(value: &Value) -> Vec<String> {
+    let array = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("models").and_then(Value::as_array))
+        .or_else(|| value.get("items").and_then(Value::as_array))
+        .or_else(|| value.get("result").and_then(Value::as_array))
+        .or_else(|| value.as_array());
+
+    let Some(items) = array else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if let Some(id) = item.as_str() {
+                return Some(id.to_string());
+            }
+            for key in ["id", "name", "model"] {
+                if let Some(id) = item.get(key).and_then(Value::as_str) {
+                    if !id.trim().is_empty() {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+            None
+        })
+        .collect()
 }
 
 /// Streams a chat completion. Text arrives through the `chat:delta` event,

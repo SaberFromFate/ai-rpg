@@ -23,6 +23,10 @@ const LLAMA_REPO: &str = "ggml-org/llama.cpp";
 
 pub struct EngineState(pub Mutex<Option<EngineHandle>>);
 
+/// Full model list per (hardware budget, uncensored flag, query). The catalog is
+/// built once, sorted and page-sliced; "next page" is a slice, not a new search.
+static CATALOG_CACHE: Mutex<Option<(String, Vec<ModelSuggestion>)>> = Mutex::new(None);
+
 /// One flag per in-flight download. The flag is shared with the streaming loop,
 /// so `download_cancel` can stop an archive or a model without killing the app.
 pub struct DownloadState(pub Mutex<HashMap<String, Arc<AtomicBool>>>);
@@ -110,6 +114,19 @@ pub struct ModelSuggestion {
     pub tool_support: bool,
     /// Alignment-removed / mature-content fine-tune.
     pub uncensored: bool,
+}
+
+/// One page of the precomputed model list. The whole list is assembled once per
+/// machine and search, so moving between pages never changes the ranking.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogPage {
+    pub models: Vec<ModelSuggestion>,
+    pub page: u32,
+    pub page_count: u32,
+    pub total: usize,
+    /// The list was assembled from the live Hugging Face API.
+    pub live: bool,
 }
 
 #[derive(Serialize)]
@@ -1173,36 +1190,80 @@ pub async fn engine_update_info(app: AppHandle) -> Result<EngineUpdateInfo, Stri
 
 #[tauri::command]
 pub async fn model_catalog() -> Result<Vec<ModelSuggestion>, String> {
-    model_search(None, None, None).await
+    Ok(model_search(None, None, None, None)
+        .await?
+        .models)
 }
 
-/// Paginated Hugging Face search. An empty query walks the curated families,
-/// a non-empty one searches every GGUF repository by name.
+/// A stable, paginated model catalog. The first call (or `refresh`) scans every
+/// curated Hugging Face family, scores the candidates for this machine and caches
+/// the complete list; later pages slice that list, so the content and ranking do
+/// not shift while the player pages through it.
 #[tauri::command]
 pub async fn model_search(
     query: Option<String>,
     page: Option<u32>,
     include_uncensored: Option<bool>,
-) -> Result<Vec<ModelSuggestion>, String> {
+    refresh: Option<bool>,
+) -> Result<CatalogPage, String> {
     let hardware = tauri::async_runtime::spawn_blocking(probe_hardware)
         .await
         .map_err(|error| format!("Подбор моделей: {error}"))?;
-    // Prefer a live Hugging Face search so the list is not frozen at build time.
-    // Offline machines still get a verified fallback list.
-    let page = page.unwrap_or(0);
-    match hf_catalog(
-        &hardware,
-        query.as_deref(),
+
+    let custom = query
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let include_uncensored = include_uncensored.unwrap_or(false);
+    let key = format!(
+        "{:.1}|{}|{}",
+        model_budget(&hardware),
+        include_uncensored,
+        custom.unwrap_or("")
+    );
+
+    let cached = CATALOG_CACHE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
+    let (models, live) = match cached {
+        Some((cached_key, models)) if !refresh.unwrap_or(false) && cached_key == key => {
+            (models, true)
+        }
+        _ => {
+            let (models, live) = match hf_catalog(&hardware, custom, include_uncensored).await {
+                Ok(models) if !models.is_empty() => (models, true),
+                Ok(_) => (fallback_catalog(&hardware), false),
+                Err(error) => {
+                    if custom.is_some() {
+                        return Err(error);
+                    }
+                    (fallback_catalog(&hardware), false)
+                }
+            };
+            if let Ok(mut guard) = CATALOG_CACHE.lock() {
+                *guard = Some((key, models.clone()));
+            }
+            (models, live)
+        }
+    };
+
+    // A custom search has longer identifiers and often only a few dozen hits;
+    // the curated list fits more cards per page on wide screens.
+    let page_size: usize = if custom.is_some() { 20 } else { 8 };
+    let total = models.len();
+    let page_count = ((total + page_size - 1) / page_size).max(1);
+    let page = page.unwrap_or(0).min((page_count - 1) as u32);
+    let start = page as usize * page_size;
+    let end = (start + page_size).min(total);
+
+    Ok(CatalogPage {
+        models: models[start..end].to_vec(),
         page,
-        include_uncensored.unwrap_or(false),
-    )
-    .await
-    {
-        Ok(models) if !models.is_empty() => Ok(models),
-        // "Load more" must not repeat the offline list on every page.
-        _ if page > 0 => Ok(Vec::new()),
-        _ => Ok(fallback_catalog(&hardware)),
-    }
+        page_count: page_count as u32,
+        total,
+        live,
+    })
 }
 
 /// Families that follow an OpenAI-compatible tool-call format and are published
@@ -1513,7 +1574,6 @@ struct HfCandidate {
 async fn hf_catalog(
     hardware: &HardwareInfo,
     query: Option<&str>,
-    page: u32,
     include_uncensored: bool,
 ) -> Result<Vec<ModelSuggestion>, String> {
     let budget = model_budget(hardware);
@@ -1538,14 +1598,13 @@ async fn hf_catalog(
         }
     }
 
-    let page_size = if custom.is_some() { 40u32 } else { 18 };
-    let per_family = if custom.is_some() { 10 } else { 4 };
-    let skip = page.saturating_mul(page_size);
+    // Scan deep enough inside every family to find both the largest fitting
+    // model and compact alternatives. One request per family, no paging: the
+    // whole result is cached and paged locally.
+    let per_family = if custom.is_some() { 30 } else { 10 };
     let mut requests = Vec::new();
     for (query, label) in families {
         let client = client.clone();
-        let limit = if custom.is_some() { "40" } else { "20" };
-        let skip = skip.to_string();
         requests.push(async move {
             let response = client
                 .get("https://huggingface.co/api/models")
@@ -1554,11 +1613,11 @@ async fn hf_catalog(
                     ("filter", "gguf"),
                     ("sort", "downloads"),
                     ("direction", "-1"),
-                    ("limit", limit),
-                    ("skip", skip.as_str()),
+                    ("limit", "100"),
+                    ("skip", "0"),
                     ("full", "true"),
                 ])
-                .timeout(std::time::Duration::from_secs(20))
+                .timeout(std::time::Duration::from_secs(25))
                 .send()
                 .await
                 .ok()?;
@@ -1738,31 +1797,11 @@ async fn hf_catalog(
     }
 
     let mut suggestions: Vec<ModelSuggestion> = Vec::new();
-    if custom.is_some() {
-        // A direct search should show everything that matched, not just the
-        // largest model of one family.
-        for (_, models) in families {
-            suggestions.extend(models);
-        }
-    } else {
-        for (_, mut models) in families {
-            models.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
-            let Some(best) = models.first().cloned() else {
-                continue;
-            };
-            let best_size = best.size_gb;
-            suggestions.push(best);
-            // Keep a faster alternative only when it is a real step down, not a
-            // toy model next to a 30B recommendation.
-            if let Some(alt) = models.iter().find(|model| {
-                model.size_gb < best_size * 0.96 && model.size_gb >= (best_size * 0.6).max(3.0)
-            }) {
-                suggestions.push(alt.clone());
-            }
-        }
+    for (_, models) in families {
+        suggestions.extend(models);
     }
 
-    suggestions.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
+    suggestions.sort_by(|a, b| a.size_gb.total_cmp(&b.size_gb));
     let safe = |model: &&ModelSuggestion| model.tool_support;
     let best_dense = suggestions
         .iter()
@@ -1774,27 +1813,43 @@ async fn hf_catalog(
         .find(|model| model.moe && safe(model))
         .or_else(|| suggestions.iter().find(|model| model.moe))
         .map(|model| model.id.clone());
+    // A light model is a real recommendation on small machines and a fast
+    // fallback on big ones: the largest one that still leaves headroom.
+    let light_limit = (budget * 0.45).max(4.0);
+    let best_light = suggestions
+        .iter()
+        .filter(|model| model.size_gb <= light_limit && safe(model))
+        .max_by(|a, b| a.size_gb.total_cmp(&b.size_gb))
+        .map(|model| model.id.clone());
     for model in suggestions.iter_mut() {
-        model.recommended = Some(&model.id) == best_dense.as_ref() || Some(&model.id) == best_moe.as_ref();
+        let mut reasons: Vec<&str> = Vec::new();
+        if Some(&model.id) == best_dense.as_ref() {
+            reasons.push("лучшая плотная модель для этой машины");
+        }
+        if Some(&model.id) == best_moe.as_ref() {
+            reasons.push("лучший MoE: неактивные эксперты помещаются в память");
+        }
+        if Some(&model.id) == best_light.as_ref() {
+            reasons.push("быстрый вариант с запасом памяти");
+        }
+        model.recommended = !reasons.is_empty();
+        if !reasons.is_empty() {
+            model.note = format!(
+                "{} Рекомендация: {}.",
+                model.note.trim_end_matches('.'),
+                reasons.join("; ")
+            );
+        }
     }
-    if custom.is_none() {
-        // Uncensored models must be present, but not crowd out the whole page.
-        let mut seen_uncensored = 0;
-        suggestions.retain(|model| {
-            if !model.uncensored {
-                return true;
-            }
-            seen_uncensored += 1;
-            seen_uncensored <= 6
-        });
-    }
+    // Recommendations first, then tool support, then MoE, then size. The order
+    // is cached, so paging never reshuffles the list.
     suggestions.sort_by(|a, b| {
         b.recommended
             .cmp(&a.recommended)
-            .then(a.uncensored.cmp(&b.uncensored))
+            .then(b.tool_support.cmp(&a.tool_support))
+            .then(a.moe.cmp(&b.moe))
             .then(b.size_gb.total_cmp(&a.size_gb))
     });
-    suggestions.truncate(if custom.is_some() { 24 } else { 18 });
     Ok(suggestions)
 }
 

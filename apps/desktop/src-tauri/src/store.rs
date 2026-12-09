@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager, State};
 
 pub struct Db(pub Mutex<Connection>);
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -90,6 +90,9 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     }
     if version < 6 {
         migrate_v6(connection)?;
+    }
+    if version < 7 {
+        migrate_v7(connection)?;
     }
     Ok(())
 }
@@ -232,6 +235,22 @@ fn migrate_v6(connection: &Connection) -> Result<(), String> {
             "BEGIN;
              ALTER TABLE campaigns ADD COLUMN reasoning INTEGER NOT NULL DEFAULT 1;
              PRAGMA user_version = 6;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Each turn stores the state after it, so the player can return to any earlier
+/// point without replaying the model. Older turns have no snapshot; the UI
+/// reports that instead of silently restoring a wrong state.
+fn migrate_v7(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "BEGIN;
+             ALTER TABLE turns ADD COLUMN state_json TEXT;
+             ALTER TABLE turns ADD COLUMN book_cursor INTEGER;
+             PRAGMA user_version = 7;
              COMMIT;",
         )
         .map_err(|error| error.to_string())?;
@@ -1121,6 +1140,10 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
 #[tauri::command]
 pub fn campaign_detail(db: State<'_, Db>, campaign_id: String) -> Result<CampaignDetail, String> {
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    campaign_detail_impl(&connection, &campaign_id)
+}
+
+fn campaign_detail_impl(connection: &Connection, campaign_id: &str) -> Result<CampaignDetail, String> {
     let campaign = connection
         .query_row(
             &format!("{CAMPAIGN_SELECT} WHERE c.id = ?1"),
@@ -1299,6 +1322,8 @@ pub fn turn_append(
     tools: Value,
     warnings: Value,
     raw: Option<String>,
+    state: Option<Value>,
+    book_cursor: Option<i64>,
 ) -> Result<TurnRecord, String> {
     let mut connection = db.0.lock().map_err(|_| "База занята".to_string())?;
     append_turn(
@@ -1310,6 +1335,8 @@ pub fn turn_append(
         tools,
         warnings,
         raw,
+        state,
+        book_cursor,
     )
 }
 
@@ -1324,6 +1351,8 @@ fn append_turn(
     tools: Value,
     warnings: Value,
     raw: Option<String>,
+    state: Option<Value>,
+    book_cursor: Option<i64>,
 ) -> Result<TurnRecord, String> {
     let transaction = connection
         .transaction()
@@ -1341,11 +1370,14 @@ fn append_turn(
     let choices_json = serde_json::to_string(&choices).unwrap_or_else(|_| "[]".to_string());
     let tools_json = serde_json::to_string(&tools).unwrap_or_else(|_| "[]".to_string());
     let warnings_json = serde_json::to_string(&warnings).unwrap_or_else(|_| "[]".to_string());
+    let state_json = state
+        .as_ref()
+        .and_then(|value| serde_json::to_string(value).ok());
 
     transaction
         .execute(
-            "INSERT INTO turns (id, campaign_id, idx, action, narration, choices_json, tools_json, warnings_json, raw, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO turns (id, campaign_id, idx, action, narration, choices_json, tools_json, warnings_json, raw, state_json, book_cursor, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 campaign_id,
@@ -1356,6 +1388,8 @@ fn append_turn(
                 tools_json,
                 warnings_json,
                 raw,
+                state_json,
+                book_cursor,
                 created_at
             ],
         )
@@ -1380,10 +1414,54 @@ fn append_turn(
     })
 }
 
+/// Moves the campaign back to the state immediately after turn `idx`: later
+/// turns are deleted and the saved snapshot becomes current again.
+#[tauri::command]
+pub fn campaign_rewind(
+    db: State<'_, Db>,
+    campaign_id: String,
+    idx: i64,
+) -> Result<CampaignDetail, String> {
+    let mut connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let row: Option<(Option<String>, String, Option<i64>)> = connection
+        .query_row(
+            "SELECT state_json, choices_json, book_cursor FROM turns WHERE campaign_id = ?1 AND idx = ?2",
+            params![campaign_id, idx],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let (state_json, choices_json, book_cursor) =
+        row.ok_or_else(|| "Этот ход не найден в истории".to_string())?;
+    let state_json = state_json.ok_or_else(|| {
+        "Для этого хода нет снимка состояния: откат работает для ходов, созданных в 0.3.5 и позже."
+            .to_string()
+    })?;
+    serde_json::from_str::<Value>(&state_json).map_err(|error| error.to_string())?;
+
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "DELETE FROM turns WHERE campaign_id = ?1 AND idx > ?2",
+            params![campaign_id, idx],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE campaigns SET state_json = ?2, choices_json = ?3, book_cursor = COALESCE(?4, book_cursor), updated_at = ?5 WHERE id = ?1",
+            params![campaign_id, state_json, choices_json, book_cursor, now_ms()],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+
+    campaign_detail_impl(&connection, &campaign_id)
+}
+
 // `OptionalExtension` is used by the row helpers above through `get`.
 #[allow(dead_code)]
-fn _assert_optional_extension(connection: &Connection) -> Option<i64> {
-    connection
+fn _assert_optional_extension(connection: &Connection) -> Option<i64> {    connection
         .query_row("SELECT 1", [], |row| row.get(0))
         .optional()
         .ok()
@@ -1483,6 +1561,8 @@ mod tests {
             serde_json::json!([{"name": "dice.roll", "ok": true}]),
             serde_json::json!(["В прозе указано здоровье"]),
             None,
+            Some(serde_json::json!({"turn": 1})),
+            None,
         )
         .unwrap();
         let second = append_turn(
@@ -1494,6 +1574,8 @@ mod tests {
             serde_json::json!([]),
             serde_json::json!([]),
             Some("raw".to_string()),
+            Some(serde_json::json!({"turn": 2})),
+            None,
         )
         .unwrap();
 

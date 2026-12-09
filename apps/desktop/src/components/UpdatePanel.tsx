@@ -11,7 +11,7 @@ interface UpdatePanelProps {
 
 type Phase = 'idle' | 'checking' | 'none' | 'available' | 'installing' | 'ready' | 'error'
 
-const MOBILE = new Set(['android', 'ios'])
+const MOBILE = new Set(['android'])
 
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message

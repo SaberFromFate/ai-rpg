@@ -1,6 +1,6 @@
 [package]
 name = "ai-rpg"
-version = "0.3.4"
+version = "0.3.5"
 description = "AI RPG — narrative role-playing client"
 authors = ["AI RPG"]
 edition = "2021"

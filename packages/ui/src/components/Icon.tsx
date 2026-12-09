@@ -24,6 +24,7 @@ export type IconName =
   | 'menu'
   | 'refresh'
   | 'trash'
+  | 'copy'
 
 const PATHS: Record<IconName, ReactNode> = {
   library: (
@@ -125,6 +126,12 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <path d="M4.5 7h15M9 7V5.2A1.2 1.2 0 0 1 10.2 4h3.6A1.2 1.2 0 0 1 15 5.2V7" />
       <path d="M6.5 7l.9 12.2A1.8 1.8 0 0 0 9.2 21h5.6a1.8 1.8 0 0 0 1.8-1.8L17.5 7" />
+    </>
+  ),
+  copy: (
+    <>
+      <rect x="8.5" y="8.5" width="11" height="12" rx="1.5" />
+      <path d="M15.5 8.5V5.5A1.5 1.5 0 0 0 14 4H5.5A1.5 1.5 0 0 0 4 5.5V15a1.5 1.5 0 0 0 1.5 1.5h3" />
     </>
   ),
 }

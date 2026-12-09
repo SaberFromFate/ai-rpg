@@ -7,6 +7,7 @@ import {
   type CastMember,
 } from './library'
 import type { ProviderSettings } from './providers'
+import type { CharacterBio } from '@airpg/core'
 
 function requestId(): string {
   try {
@@ -142,6 +143,7 @@ export interface GeneratedCharacter {
   name: string
   role: string
   bio: string
+  profile: CharacterBio
   level: number
   hp: number
   maxHp: number
@@ -153,6 +155,17 @@ const CHARACTER_SCHEMA = `{
   "name": "имя персонажа",
   "role": "кто он в этом мире: профессия, происхождение, место в истории",
   "bio": "2–4 предложения: внешность, характер, прошлое и мотивация",
+  "profile": {
+    "gender": "пол",
+    "race": "раса или народ",
+    "className": "класс, профессия или ремесло",
+    "age": "возраст",
+    "appearance": "внешность",
+    "personality": "характер",
+    "background": "прошлое",
+    "goal": "цель и мотивация",
+    "traits": ["особенность", "особенность"]
+  },
   "level": 1,
   "hp": 12,
   "maxHp": 12,
@@ -283,10 +296,25 @@ export async function generateCharacter(request: CharacterRequest): Promise<Gene
         .slice(0, 6)
     : []
 
+  const rawProfile = (parsed.profile ?? {}) as Record<string, unknown>
+  const traits = Array.isArray(rawProfile.traits)
+    ? rawProfile.traits
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+        .slice(0, 12)
+    : []
+  const profile: CharacterBio = {}
+  for (const key of ['gender', 'race', 'className', 'age', 'appearance', 'personality', 'background', 'goal'] as const) {
+    const value = textField(rawProfile[key]) || (key === 'className' ? textField(rawProfile.class) : '')
+    if (value) profile[key] = value
+  }
+  if (traits.length > 0) profile.traits = traits
+
   return {
     name: request.name.trim() || textField(parsed.name) || (russian ? 'Путник' : 'Wanderer'),
     role: textField(parsed.role) || request.role,
     bio: textField(parsed.bio),
+    profile,
     level: number(parsed.level, 1, 1, 20),
     hp,
     maxHp,

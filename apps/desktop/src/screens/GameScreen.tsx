@@ -4,6 +4,7 @@ import {
   DEFAULT_MODULES,
   normalizeModules,
   normalizeState,
+  type CharacterBio,
   type Choice,
   type GameState,
   type NpcState,
@@ -19,6 +20,7 @@ import {
   bookScene,
   campaignDetail,
   deleteLastTurn,
+  rewindCampaign,
   saveCampaign,
   setCampaignOpening,
   updateCampaignMeta,
@@ -30,7 +32,7 @@ import {
 } from '../lib/library'
 import { cancelScene, CancelledError, activeProvider, runScene } from '../lib/engine'
 import { adherenceGuidance, generateOpening } from '../lib/bookProfile'
-import { loadProviders, type ProviderSettings } from '../lib/providers'
+import { loadProviders, saveProviders, upsertProvider, type ProviderSettings } from '../lib/providers'
 
 interface GameScreenProps {
   t: Translate
@@ -58,7 +60,10 @@ const MODULE_TOGGLES: Array<{ key: keyof ToolModules; label: MessageKey; hint: M
 
 const TOOL_LABELS: Record<string, MessageKey> = {
   'dice.roll': 'tool.dice',
+  'npc.check': 'tool.npcCheck',
   'character.update': 'tool.character',
+  'character.profile': 'tool.profile',
+  'character.level_up': 'tool.levelUp',
   'inventory.add': 'tool.inventoryAdd',
   'inventory.remove': 'tool.inventoryRemove',
   'inventory.list': 'tool.inventoryList',
@@ -67,7 +72,10 @@ const TOOL_LABELS: Record<string, MessageKey> = {
   'world.move': 'tool.move',
   'world.flag': 'tool.flag',
   'world.advance_time': 'tool.time',
+  'rest.take': 'tool.rest',
   'npc.update': 'tool.npc',
+  'npc.relationship': 'tool.relationship',
+  'party.set': 'tool.party',
   'quest.log': 'tool.quest',
   'choices.offer': 'tool.choices',
 }
@@ -79,6 +87,13 @@ const STATUS_LABELS: Record<TurnStatus, MessageKey> = {
   choices: 'game.status.choices',
   audit: 'game.status.audit',
 }
+
+const TEMPERATURE_PRESETS: Array<{ value: number; label: MessageKey }> = [
+  { value: 0.6, label: 'game.temp.calm' },
+  { value: 0.8, label: 'game.temp.balanced' },
+  { value: 1.0, label: 'game.temp.lively' },
+  { value: 1.15, label: 'game.temp.wild' },
+]
 
 function parseArgs(invocation: ToolInvocation): Record<string, unknown> {
   try {
@@ -101,6 +116,27 @@ function toolDetail(invocation: ToolInvocation, t: Translate): string {
       dc: String(result.dc ?? args.dc ?? ''),
       outcome: result.success ? t('tool.success') : t('tool.failure'),
     })
+  }
+  if (invocation.name === 'npc.check') {
+    if (typeof result.total !== 'number') return String(args.name ?? '')
+    return `${String(result.name ?? args.name ?? '')}: ${t('tool.diceResult', {
+      stat: String(result.stat ?? args.stat ?? ''),
+      total: result.total,
+      dc: String(result.dc ?? args.dc ?? ''),
+      outcome: result.success ? t('tool.success') : t('tool.failure'),
+    })}`
+  }
+  if (invocation.name === 'rest.take') {
+    return `${Number(args.hours) || 0} ч · ${t('tool.hpDelta', { delta: `+${Number(result.hp) || 0}` })}`
+  }
+  if (invocation.name === 'character.level_up') {
+    return `Lv ${String(result.level ?? '')}`
+  }
+  if (invocation.name === 'party.set') {
+    return `${String(args.name ?? '')} ${args.inParty ? '→' : '←'} ${t('tool.party')}`
+  }
+  if (invocation.name === 'npc.relationship') {
+    return `${String(args.name ?? '')}: ${String(args.relationship ?? '')}`
   }
   if (invocation.name === 'character.update') {
     const delta = typeof args.hpDelta === 'number' ? args.hpDelta : null
@@ -156,22 +192,89 @@ function attitudeLabel(attitude: number, t: Translate): { text: string; tone: st
   return { text: t('world.attitude.neutral'), tone: '' }
 }
 
-function NpcList({ npcs, t }: { npcs: NpcState[]; t: Translate }) {
+const BIO_FIELDS: Array<[keyof CharacterBio, MessageKey]> = [
+  ['gender', 'sidebar.bio.gender'],
+  ['race', 'sidebar.bio.race'],
+  ['className', 'sidebar.bio.className'],
+  ['age', 'sidebar.bio.age'],
+  ['appearance', 'sidebar.bio.appearance'],
+  ['personality', 'sidebar.bio.personality'],
+  ['background', 'sidebar.bio.background'],
+  ['goal', 'sidebar.bio.goal'],
+]
+
+function BioBlock({ bio, t }: { bio: CharacterBio | undefined; t: Translate }) {
+  if (!bio) return null
+  const rows = BIO_FIELDS.flatMap(([key, label]) => {
+    const value = bio[key]
+    return typeof value === 'string' && value.trim() ? [[t(label), value.trim()] as const] : []
+  })
+  if (bio.traits?.length) rows.push([t('sidebar.bio.traits'), bio.traits.join(', ')])
+  if (rows.length === 0) return null
+  return (
+    <dl className="bio-grid">
+      {rows.map(([label, value]) => (
+        <div key={label} className="bio-grid__row">
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+function NpcCard({
+  npc,
+  t,
+  showStats,
+}: {
+  npc: NpcState
+  t: Translate
+  showStats: boolean
+}) {
+  const attitude = attitudeLabel(npc.attitude, t)
+  return (
+    <li className={['world-list__item', npc.alive === false ? 'is-dead' : ''].filter(Boolean).join(' ')}>
+      <div className="world-list__head">
+        <strong>{npc.name}</strong>
+        <span className="world-badges">
+          {npc.relationship ? <span className="world-badge is-bond">{npc.relationship}</span> : null}
+          {npc.alive === false ? (
+            <span className="world-badge is-bad">{t('sidebar.dead')}</span>
+          ) : (
+            <span className={`world-badge ${attitude.tone}`}>{attitude.text}</span>
+          )}
+        </span>
+      </div>
+      {npc.role ? <span className="world-list__role">{npc.role}</span> : null}
+      {showStats ? (
+        <div className="world-list__stats">
+          {npc.hp !== undefined && npc.maxHp !== undefined ? (
+            <StatBar label="HP" value={npc.hp} max={npc.maxHp} tone="danger" />
+          ) : null}
+          {npc.stats ? (
+            <div className="world-list__attrs">
+              {Object.entries(npc.stats).map(([name, value]) => (
+                <span key={name} className="world-attr">
+                  {name} {value}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <BioBlock bio={npc.profile} t={t} />
+      {npc.notes ? <p className="world-list__note">{npc.notes}</p> : null}
+    </li>
+  )
+}
+
+function NpcList({ npcs, t, showStats = false }: { npcs: NpcState[]; t: Translate; showStats?: boolean }) {
   return (
     <ul className="world-list">
-      {npcs.map((npc, index) => {
-        const attitude = attitudeLabel(npc.attitude, t)
-        return (
-          <li key={`${npc.name}-${index}`} className="world-list__item">
-            <div className="world-list__head">
-              <strong>{npc.name}</strong>
-              <span className={`world-badge ${attitude.tone}`}>{attitude.text}</span>
-            </div>
-            {npc.role ? <span className="world-list__role">{npc.role}</span> : null}
-            {npc.notes ? <p className="world-list__note">{npc.notes}</p> : null}
-          </li>
-        )
-      })}
+      {npcs.map((npc, index) => (
+        <NpcCard key={`${npc.name}-${index}`} npc={npc} t={t} showStats={showStats} />
+      ))}
     </ul>
   )
 }
@@ -207,6 +310,30 @@ function castBrief(cast: CastMember[]): string {
   return lines.filter(Boolean).join('\n')
 }
 
+function composeAction(
+  mode: 'do' | 'say' | 'think',
+  text: string,
+  sayTarget: string,
+  locale: 'ru' | 'en',
+): string {
+  const body = text.trim()
+  if (mode === 'do') return body
+  if (mode === 'think') {
+    return locale === 'ru'
+      ? `Игрок размышляет про себя: «${body}». Опиши ход мыслей, то, что он может сообразить, и при необходимости проверь Волю или соответствующую характеристику.`
+      : `The player thinks to themselves: “${body}”. Show the train of thought, what they may realise, and roll a check if needed.`
+  }
+  const target = sayTarget === 'auto' ? '' : sayTarget === 'all' ? (locale === 'ru' ? 'всем присутствующим' : 'everyone present') : sayTarget
+  if (locale === 'ru') {
+    return target
+      ? `Игрок говорит (${target}): «${body}». Передай ответные реплики и реакцию собеседников, сохраняя их голос и характер.`
+      : `Игрок говорит вслух: «${body}». Определи по контексту, к кому обращена речь, и передай ответные реплики и реакцию.`
+  }
+  return target
+    ? `The player says (to ${target}): “${body}”. Write the replies and reactions, keeping each voice in character.`
+    : `The player says aloud: “${body}”. Work out from context who is addressed, then write the replies and reactions.`
+}
+
 export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onNeedSettings }: GameScreenProps) {
   const [detail, setDetail] = useState<CampaignDetail | null>(null)
   const [state, setState] = useState<GameState | null>(null)
@@ -219,7 +346,15 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const [pending, setPending] = useState<Pending | null>(null)
   const [stage, setStage] = useState<TurnStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
+  const [mode, setMode] = useState<'do' | 'say' | 'think'>('do')
+  const [sayTarget, setSayTarget] = useState<string>(
+    () => window.localStorage.getItem('airpg.game.sayTarget') ?? 'auto',
+  )
+  const [temperature, setTemperature] = useState(0.9)
+  const [rewindBusy, setRewindBusy] = useState(false)
+  const [restBusy, setRestBusy] = useState(false)
   const [scene, setScene] = useState<BookScene | null>(null)
   const [profile, setProfile] = useState<BookProfile | null>(null)
   const [bookExcerpt, setBookExcerpt] = useState('')
@@ -228,7 +363,6 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   )
   const [cancelling, setCancelling] = useState(false)
   const [openingBusy, setOpeningBusy] = useState(false)
-  const [copyHint, setCopyHint] = useState<string | null>(null)
   const runToken = useRef(0)
   const runPromise = useRef<Promise<void> | null>(null)
   const feedRef = useRef<HTMLDivElement>(null)
@@ -328,9 +462,15 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   // Reasoning is a campaign-level choice: the same provider may be used with
   // and without it in different campaigns.
   const modelProvider = useMemo(
-    () => (provider ? { ...provider, disableThinking: !reasoning } : null),
-    [provider, reasoning],
+    () => (provider ? { ...provider, disableThinking: !reasoning, temperature } : null),
+    [provider, reasoning, temperature],
   )
+
+  useEffect(() => {
+    if (provider) setTemperature(provider.temperature)
+    // Load the saved value when the provider changes; edits stay local to the session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [provider?.id])
 
   useEffect(() => {
     if (provider && provider.id !== providerId) {
@@ -346,6 +486,22 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     },
     [campaignId],
   )
+
+  const changeTemperature = useCallback(
+    (value: number) => {
+      setTemperature(value)
+      if (!provider) return
+      const next = { ...provider, temperature: value }
+      saveProviders(upsertProvider(loadProviders(), next))
+      setProviders((current) => current.map((item) => (item.id === next.id ? next : item)))
+    },
+    [provider],
+  )
+
+  const changeSayTarget = useCallback((value: string) => {
+    setSayTarget(value)
+    window.localStorage.setItem('airpg.game.sayTarget', value)
+  }, [])
 
   useEffect(() => {
     const node = feedRef.current
@@ -380,8 +536,9 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   )
 
   const act = useCallback(
-    async (rawAction: string) => {
+    async (rawAction: string, displayAction?: string) => {
       const action = rawAction.trim()
+      const shownAction = (displayAction ?? rawAction).trim() || action
       if (!action || pending || !state) return
 
       if (!modelProvider) {
@@ -391,9 +548,10 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
 
       const token = ++runToken.current
       setError(null)
+      setNotice(null)
       setDraft('')
       setStage('thinking')
-      setPending({ action, text: '', tools: [] })
+      setPending({ action: shownAction, text: '', tools: [] })
 
       const task = (async () => {
         try {
@@ -515,12 +673,14 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
 
           const record = await appendTurn(
             campaignId,
-            action,
+            shownAction,
             result.narration,
             result.choices,
             result.raw,
             result.invocations,
             result.warnings,
+            result.state,
+            nextCursor,
           )
           if (!alive()) {
             // Cancel raced the insert: drop it so the previous turn is restored.
@@ -531,11 +691,11 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           await persist(result.state, result.choices, undefined, nextCursor)
         } catch (reason) {
           if (reason instanceof CancelledError) {
-            setDraft(action)
+            setDraft(shownAction)
             return
           }
           setError(reason instanceof Error ? reason.message : String(reason))
-          setDraft(action)
+          setDraft(shownAction)
         }
       })()
 
@@ -552,6 +712,15 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     },
     [campaignId, detail, locale, modelProvider, modules, pending, persist, state, t, turns],
   )
+
+  useEffect(() => {
+    const handler = () => {
+      if (!draft.trim() || pending) return
+      void act(composeAction(mode, draft, sayTarget, locale), draft)
+    }
+    window.addEventListener('airpg:proceed', handler)
+    return () => window.removeEventListener('airpg:proceed', handler)
+  }, [act, draft, locale, mode, pending, sayTarget])
 
   /** Stops the model and rolls the campaign back to the turn before this one. */
   const cancel = useCallback(async () => {
@@ -611,65 +780,86 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     }
   }, [campaignId, detail, locale, modelProvider, openingBusy, profile])
 
-  /** Copies the campaign setup exactly as it was created: no turns. */
-  const copySetup = useCallback(async () => {
-    if (!detail) return
-    const campaign = detail.campaign
-    const mode =
-      campaign.mode === 'book'
-        ? `${t('library.mode.book')} — ${
-            campaign.bookMode === 'universe'
-              ? t('campaign.bookMode.universe')
-              : t('campaign.bookMode.plot')
-          }`
-        : t('library.mode.original')
-    const cast = campaign.cast
-      .map(
-        (member) =>
-          `- ${member.name}${member.role ? ` — ${member.role}` : ''}${member.player ? ` (${t('game.copyPlayer')})` : ''}` +
-          `${member.replaces ? ` [${t('game.copyReplaces')}: ${member.replaces}]` : ''}` +
-          `${member.description ? `\n  ${member.description}` : ''}`,
-      )
-      .join('\n')
-    const body = [
-      `# ${campaign.title}`,
-      `${t('game.copyMode')}: ${mode}`,
-      campaign.bookTitle ? `${t('game.copyBook')}: ${campaign.bookTitle}` : '',
-      campaign.mode === 'book'
-        ? `${t('game.copyAdherence')}: ${Math.round((campaign.bookAdherence ?? 0) * 100)}%`
-        : '',
-      campaign.premise ? `\n## ${t('game.copyPremise')}\n${campaign.premise}` : '',
-      cast ? `\n## ${t('game.copyCast')}\n${cast}` : '',
-      campaign.opening ? `\n## ${t('game.copyOpening')}\n${campaign.opening}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-
-    try {
-      await navigator.clipboard.writeText(body)
-      setCopyHint(t('game.copySetupDone'))
-    } catch (reason) {
+  /** Returns to the state right after the clicked turn; later turns are dropped. */
+  const rewindTo = useCallback(
+    async (index: number) => {
+      if (rewindBusy || pending) return
+      const ok = window.confirm(t('game.rewindConfirm'))
+      if (!ok) return
+      setRewindBusy(true)
+      setError(null)
+      setNotice(null)
       try {
-        const area = document.createElement('textarea')
-        area.value = body
-        area.style.position = 'fixed'
-        area.style.opacity = '0'
-        document.body.appendChild(area)
-        area.select()
-        document.execCommand('copy')
-        area.remove()
-        setCopyHint(t('game.copySetupDone'))
-      } catch {
+        const value = await rewindCampaign(campaignId, index)
+        setDetail(value)
+        setState(normalizeState(value.state))
+        setChoices(value.choices)
+        setTurns(value.turns)
+        setDraft('')
+        setNotice(t('game.rewindDone', { turn: index + 1 }))
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason))
+      } finally {
+        setRewindBusy(false)
+      }
+    },
+    [campaignId, pending, rewindBusy, t],
+  )
+
+  /** Player-side rest: no model call, so a night cannot be refused or invented. */
+  const rest = useCallback(async () => {
+    if (!state || pending || restBusy) return
+    setRestBusy(true)
+    try {
+      const next: GameState = {
+        ...state,
+        character: { ...state.character, hp: state.character.maxHp, stats: { ...state.character.stats } },
+        inventory: state.inventory.map((item) => ({
+          ...item,
+          ...(item.tags
+            ? { tags: item.tags.filter((tag) => !/сломан|поврежд|broken|damaged/i.test(tag)) }
+            : {}),
+        })),
+        npcs: state.npcs.map((npc) =>
+          npc.party && npc.alive !== false && npc.maxHp !== undefined
+            ? { ...npc, hp: npc.maxHp }
+            : { ...npc },
+        ),
+        clock: {
+          day: state.clock.day + (state.clock.minute + 480 >= 1440 ? 1 : 0),
+          minute: (state.clock.minute + 480) % 1440,
+        },
+      }
+      for (const item of next.inventory) {
+        if (item.tags && item.tags.length === 0) delete item.tags
+      }
+      await persist(next, choices)
+      setNotice(t('game.restDone'))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setRestBusy(false)
+    }
+  }, [choices, pending, persist, restBusy, state, t])
+
+  /** Drops one item (or one unit of it) without asking the model. */
+  const dropItem = useCallback(
+    async (name: string) => {
+      if (!state || pending) return
+      const inventory = state.inventory.flatMap((item) => {
+        if (item.name !== name) return [item]
+        if (item.quantity > 1) return [{ ...item, quantity: item.quantity - 1 }]
+        return []
+      })
+      try {
+        await persist({ ...state, inventory }, choices)
+        setNotice(t('game.dropItemDone', { name }))
+      } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason))
       }
-    }
-  }, [detail, t])
-
-  useEffect(() => {
-    const handler = () => void copySetup()
-    window.addEventListener('airpg:copy-setup', handler)
-    return () => window.removeEventListener('airpg:copy-setup', handler)
-  }, [copySetup])
+    },
+    [choices, pending, persist, state, t],
+  )
 
   const changeChapter = useCallback(
     async (delta: number) => {
@@ -720,6 +910,15 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const character = state.character
   const lastChoices = pending ? [] : choices
   const activeQuests = state.quests.filter((quest) => quest.status === 'active')
+  const party = state.npcs.filter((npc) => npc.party && npc.alive !== false)
+  const acquaintances = state.npcs.filter((npc) => !npc.party && npc.alive !== false)
+  const dead = state.npcs.filter((npc) => npc.alive === false)
+  const contextWindow = provider?.contextWindow ?? 32768
+  const contextChars =
+    turns.slice(-8).reduce((sum, turn) => sum + turn.action.length + turn.narration.length, 0) +
+    choices.reduce((sum, choice) => sum + choice.text.length, 0) +
+    draft.length
+  const contextTokens = Math.max(0, Math.round(contextChars / 4))
 
   return (
     <div className={['game', sidebarOpen ? 'is-sidebar-open' : ''].filter(Boolean).join(' ')}>
@@ -772,24 +971,28 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
 
         <div className="game__sectionHead">
           <h2 className="game__chaptersTitle">{t('game.history')}</h2>
-          <Button variant="ghost" onClick={() => void copySetup()}>
-            {t('game.copySetup')}
-          </Button>
         </div>
-        {copyHint ? <p className="hint">{copyHint}</p> : null}
         {turns.length === 0 ? (
           <p className="hint">{t('game.noHistory')}</p>
         ) : (
           <ol className="chapters">
             {turns.map((turn) => (
               <li key={turn.idx} className="chapter">
-                <span className="chapter__index">{String(turn.idx + 1).padStart(2, '0')}</span>
-                <span className="chapter__title">{turn.action}</span>
-                {turn.tools.length > 0 ? (
-                  <span className="chapter__tools" title={turn.tools.map((tool) => tool.name).join(', ')}>
-                    {turn.tools.length}
-                  </span>
-                ) : null}
+                <button
+                  type="button"
+                  className="chapter__jump"
+                  title={t('game.rewind')}
+                  disabled={rewindBusy || pending !== null}
+                  onClick={() => void rewindTo(turn.idx)}
+                >
+                  <span className="chapter__index">{String(turn.idx + 1).padStart(2, '0')}</span>
+                  <span className="chapter__title">{turn.action}</span>
+                  {turn.tools.length > 0 ? (
+                    <span className="chapter__tools" title={turn.tools.map((tool) => tool.name).join(', ')}>
+                      {turn.tools.length}
+                    </span>
+                  ) : null}
+                </button>
               </li>
             ))}
           </ol>
@@ -931,10 +1134,47 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           className="composer"
           onSubmit={(event) => {
             event.preventDefault()
-            void act(draft)
+            void act(composeAction(mode, draft, sayTarget, locale), draft)
           }}
         >
+          {notice ? <p className="status status--ok">{notice}</p> : null}
           {error ? <p className="form-error">{error}</p> : null}
+          <div className="composer__modes" role="group" aria-label={t('game.choices')}>
+            {(['do', 'say', 'think'] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                className={`composer__mode ${mode === value ? 'is-active' : ''}`}
+                aria-pressed={mode === value}
+                onClick={() => setMode(value)}
+              >
+                {t(value === 'do' ? 'game.mode.do' : value === 'say' ? 'game.mode.say' : 'game.mode.think')}
+              </button>
+            ))}
+            {mode !== 'do' ? (
+              <span className="composer__modeHint">
+                {t(mode === 'say' ? 'game.mode.sayHint' : 'game.mode.thinkHint')}
+              </span>
+            ) : null}
+            {mode === 'say' ? (
+              <select
+                className="select select--compact"
+                value={sayTarget}
+                onChange={(event) => changeSayTarget(event.target.value)}
+                title={t('game.sayTo')}
+              >
+                <option value="auto">{t('game.sayAuto')}</option>
+                <option value="all">{t('game.sayAll')}</option>
+                {state.npcs
+                  .filter((npc) => npc.alive !== false)
+                  .map((npc) => (
+                    <option key={npc.name} value={npc.name}>
+                      {npc.name}
+                    </option>
+                  ))}
+              </select>
+            ) : null}
+          </div>
           <textarea
             ref={composerRef}
             className="composer__input"
@@ -946,13 +1186,17 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             onKeyDown={(event) => {
               if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
                 event.preventDefault()
-                void act(draft)
+                event.stopPropagation()
+                void act(composeAction(mode, draft, sayTarget, locale), draft)
               }
             }}
           />
           <div className="composer__foot">
             <div className="composer__tools">
               <span className="composer__hint">{t('game.continueHint')}</span>
+              <span className="composer__meter" title={t('game.contextHint')}>
+                {t('game.context')}: {contextTokens.toLocaleString()} / {contextWindow.toLocaleString()}
+              </span>
               {providers.length > 0 ? (
                 <select
                   className="select"
@@ -975,6 +1219,23 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                   {t('game.setupProvider')}
                 </button>
               )}
+              <label className="composer__temp" title={t('game.contextHint')}>
+                <span>{t('game.temperature')}</span>
+                <select
+                  className="select select--compact"
+                  value={temperature}
+                  onChange={(event) => changeTemperature(Number(event.target.value))}
+                >
+                  {!TEMPERATURE_PRESETS.some((preset) => preset.value === temperature) ? (
+                    <option value={temperature}>{temperature.toFixed(2)}</option>
+                  ) : null}
+                  {TEMPERATURE_PRESETS.map((preset) => (
+                    <option key={preset.value} value={preset.value}>
+                      {t(preset.label)}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <label className="checkbox checkbox--inline" title={t('game.reasoningHint')}>
                 <input
                   type="checkbox"
@@ -1024,6 +1285,12 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             </div>
           </div>
           {character.bio ? <p className="character__bio">{character.bio}</p> : null}
+          <BioBlock bio={character.profile} t={t} />
+          <div className="character__rest">
+            <Button variant="ghost" onClick={() => void rest()} disabled={pending !== null || restBusy}>
+              {t('game.rest')}
+            </Button>
+          </div>
           <StatBar label={t('sidebar.hp')} value={character.hp} max={character.maxHp} tone="danger" />
           <h3 className="subhead">{t('sidebar.stats')}</h3>
           <dl className="attrs">
@@ -1046,17 +1313,41 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           ) : (
             <ul className="chips">
               {state.inventory.map((item) => (
-                <li key={item.name} className="chip">
-                  {item.quantity > 1 ? `${item.name} ×${item.quantity}` : item.name}
+                <li key={item.name} className="chip chip--item">
+                  <span>{item.quantity > 1 ? `${item.name} ×${item.quantity}` : item.name}</span>
+                  <button
+                    type="button"
+                    className="chip__drop"
+                    title={t('game.dropItem')}
+                    aria-label={`${t('game.dropItem')}: ${item.name}`}
+                    disabled={pending !== null}
+                    onClick={() => void dropItem(item.name)}
+                  >
+                    ×
+                  </button>
                 </li>
               ))}
             </ul>
           )}
         </Panel>
 
-        {state.npcs.length > 0 ? (
+        <Panel title={t('sidebar.party')}>
+          {party.length === 0 ? (
+            <p className="hint">{t('sidebar.partyEmpty')}</p>
+          ) : (
+            <NpcList npcs={party} t={t} showStats />
+          )}
+        </Panel>
+
+        {acquaintances.length > 0 ? (
           <Panel title={t('sidebar.npcs')}>
-            <NpcList npcs={state.npcs.slice(-8)} t={t} />
+            <NpcList npcs={acquaintances.slice(-10)} t={t} />
+          </Panel>
+        ) : null}
+
+        {dead.length > 0 ? (
+          <Panel title={t('sidebar.dead')}>
+            <NpcList npcs={dead} t={t} />
           </Panel>
         ) : null}
 

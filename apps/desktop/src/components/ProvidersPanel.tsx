@@ -444,6 +444,22 @@ export function ProvidersPanel({ t }: ProvidersPanelProps) {
                   onChange={(event) => patchDraft({ maxTokens: Number(event.target.value) })}
                 />
               </div>
+              <div className="field">
+                <label className="field__label" htmlFor="provider-context">
+                  {t('providers.field.contextWindow')}
+                </label>
+                <input
+                  id="provider-context"
+                  className="input"
+                  type="number"
+                  min={1024}
+                  max={2000000}
+                  step={1024}
+                  value={draft.contextWindow}
+                  onChange={(event) => patchDraft({ contextWindow: Number(event.target.value) })}
+                />
+                <p className="field__hint">{t('providers.field.contextWindowHint')}</p>
+              </div>
             </div>
 
             <div className="form__actions">

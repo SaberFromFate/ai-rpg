@@ -255,8 +255,25 @@ export async function appendTurn(
   raw: string | null,
   tools: ToolInvocation[] = [],
   warnings: string[] = [],
+  state?: GameState,
+  bookCursor?: number,
 ): Promise<TurnRecord> {
-  return invoke<TurnRecord>('turn_append', { campaignId, action, narration, choices, raw, tools, warnings })
+  return invoke<TurnRecord>('turn_append', {
+    campaignId,
+    action,
+    narration,
+    choices,
+    raw,
+    tools,
+    warnings,
+    state,
+    bookCursor,
+  })
+}
+
+/** Returns the campaign to the state right after the chosen turn. */
+export async function rewindCampaign(campaignId: string, idx: number): Promise<CampaignDetail> {
+  return invoke<CampaignDetail>('campaign_rewind', { campaignId, idx })
 }
 
 /**

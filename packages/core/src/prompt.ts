@@ -1,6 +1,6 @@
 import type { ChatMessage } from './chat'
 import type { ToolDefinition } from './chat'
-import type { GameState } from './types'
+import type { CharacterBio, GameState } from './types'
 
 export interface PromptOptions {
   language?: string
@@ -10,6 +10,29 @@ export interface PromptOptions {
 
 function clockText(day: number, minute: number): string {
   return `день ${day}, ${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
+}
+
+const BIO_LABELS: Array<[keyof CharacterBio, string]> = [
+  ['gender', 'пол'],
+  ['race', 'раса'],
+  ['className', 'класс'],
+  ['age', 'возраст'],
+  ['appearance', 'внешность'],
+  ['personality', 'характер'],
+  ['background', 'прошлое'],
+  ['goal', 'цель'],
+]
+
+/** One-line structured biography for the prompt and the people panel. */
+export function bioText(bio: CharacterBio | undefined): string {
+  if (!bio) return ''
+  const parts = BIO_LABELS.flatMap(([key, label]) => {
+    const value = bio[key]
+    return typeof value === 'string' && value.trim() ? [`${label}: ${value.trim()}`] : []
+  })
+  if (bio.traits?.length) parts.push(`особенности: ${bio.traits.join(', ')}`)
+  if (bio.notes?.trim()) parts.push(`заметки: ${bio.notes.trim()}`)
+  return parts.join('; ')
 }
 
 const QUEST_MARK: Record<string, string> = { active: '!', done: '✓', failed: '✗' }
@@ -28,13 +51,37 @@ export function stateSummary(state: GameState): string {
     .map((fact) => `— [${fact.kind}] ${fact.text}`)
     .join('\n')
   const npcs = state.npcs
-    .slice(-8)
+    .filter((npc) => npc.alive !== false && !npc.party)
+    .slice(-10)
     .map((npc) => {
-      const details = [npc.role, npc.attitude !== 0 ? `отношение ${npc.attitude > 0 ? '+' : ''}${npc.attitude}` : '']
+      const details = [
+        npc.role,
+        npc.relationship,
+        npc.attitude !== 0 ? `отношение ${npc.attitude > 0 ? '+' : ''}${npc.attitude}` : '',
+        bioText(npc.profile),
+      ]
         .filter(Boolean)
         .join(', ')
       return `— ${npc.name}${details ? ` (${details})` : ''}${npc.notes ? `: ${npc.notes}` : ''}`
     })
+    .join('\n')
+  const party = state.npcs
+    .filter((npc) => npc.party && npc.alive !== false)
+    .map((npc) => {
+      const stats = npc.stats
+        ? Object.entries(npc.stats)
+            .map(([name, value]) => `${name} ${value}`)
+            .join(', ')
+        : ''
+      const hp = npc.hp !== undefined && npc.maxHp !== undefined ? `HP ${npc.hp}/${npc.maxHp}` : ''
+      const bio = bioText(npc.profile)
+      const details = [npc.role, npc.relationship, hp, stats, bio].filter(Boolean).join(', ')
+      return `— ${npc.name}${details ? ` (${details})` : ''}`
+    })
+    .join('\n')
+  const dead = state.npcs
+    .filter((npc) => npc.alive === false)
+    .map((npc) => `— ${npc.name}${npc.role ? ` (${npc.role})` : ''}`)
     .join('\n')
   const quests = state.quests
     .slice(-8)
@@ -50,10 +97,13 @@ export function stateSummary(state: GameState): string {
     `Время: ${clockText(state.clock.day, state.clock.minute)}`,
     `Персонаж: ${character.name}, уровень ${character.level}`,
     character.bio ? `О персонаже: ${character.bio}` : '',
+    bioText(character.profile) ? `Досье персонажа: ${bioText(character.profile)}` : '',
     `Здоровье: ${character.hp}/${character.maxHp}`,
     `Характеристики: ${stats}`,
     `Инвентарь: ${inventory}`,
+    party ? `Команда (в пати, видны статы):\n${party}` : 'Команда: пусто',
     npcs ? `Знакомые:\n${npcs}` : '',
+    dead ? `Погибшие знакомые:\n${dead}` : '',
     quests ? `Задания (! в работе, ✓ выполнено, ✗ провалено):\n${quests}` : '',
     flags ? `Флаги мира: ${flags}` : '',
     facts ? `Известные факты:\n${facts}` : 'Известных фактов пока нет.',
@@ -99,8 +149,10 @@ export function buildSystemPrompt(
   options: PromptOptions = {},
 ): string {
   const language = options.language ?? 'русском'
-  const maxWords = options.maxWords ?? 180
-  const style = options.style ?? 'мрачное тёмное фэнтези, плотная проза, без пафоса'
+  const maxWords = options.maxWords ?? 300
+  const style =
+    options.style ??
+    'живое тёмное фэнтези: плотная атмосферная проза, конкретные детали, вязкий ритм, без пафоса и без сухих пересказов'
   const names = new Set(tools.map((tool) => tool.name))
   const toolNames = tools.map((tool) => tool.name).join(', ')
 
@@ -108,21 +160,38 @@ export function buildSystemPrompt(
     names.has('dice.roll')
       ? '- ПРОВЕРКА ОБЯЗАТЕЛЬНА. Если исход действия не гарантирован — драка, лазание, прыжок, скрытность, взлом, убеждение, выживание, — сначала вызови dice.roll и только потом опиши уже полученный результат. Не описывай успех или провал до броска.'
       : '- Ты не описываешь броски и числа: проверки в этой истории не используются.',
+    ...(names.has('npc.check')
+      ? ['- Когда опасность или напряжение касается спутника или знакомого, его спасбросок бросай через npc.check по его характеристикам. Не решай за НПС, выдержит ли он, без броска.']
+      : []),
     ...(names.has('inventory.add')
       ? ['- Ты не создаёшь и не теряешь предметы в прозе: получение — inventory.add, потеря — inventory.remove.']
       : []),
     ...(names.has('character.update')
       ? ['- Урон и лечение применяй только через character.update. Никогда не пиши числа здоровья, «−3 hp», «10/18» в тексте.']
       : []),
-    ...(names.has('npc.update') ? ['- Встреченных персонажей и их отношение к игроку сохраняй через npc.update.'] : []),
+    ...(names.has('character.level_up')
+      ? ['- Повышай уровень через character.level_up только после настоящей вехи: завершённой арки, трудной победы, важной клятвы. За один раз не больше одного уровня; характеристики расти в сторону, подсказанную биографией героя.']
+      : []),
+    ...(names.has('npc.update')
+      ? ['- Встреченных персонажей, их отношение, связь с игроком, структурированное досье и статы сохраняй через npc.update. Погибших отмечай alive=false, спутников — party=true.']
+      : []),
+    ...(names.has('npc.relationship')
+      ? ['- Родство и близость (друг, жена, любовница, бывший, наставник, враг) веди через npc.relationship; не выдумывай их в прозе без фиксации.']
+      : []),
+    ...(names.has('rest.take')
+      ? ['- Отдых, сон или лечение в безопасном месте проводи через rest.take: он восстанавливает HP и снаряжение и двигает время.']
+      : []),
     ...(names.has('quest.log') ? ['- Цели, обещания и тайны веди через quest.log; выполненные задания закрывай статусом done или failed.'] : []),
     ...(names.has('world.flag') ? ['- Необратимые изменения мира (дверь открыта, стража поднята, ритуал начат) отмечай через world.flag.'] : []),
     ...(names.has('world.advance_time') ? ['- Если сцена занимает заметное время (сон, дорога, ожидание), вызывай world.advance_time.'] : []),
     '- Каждый ход ОБЯЗАН закончиться вызовом choices.offer с 3–4 конкретными вариантами действий. Ход без choices.offer считается ошибкой.',
     '- Важные имена, обещания и открытия сохраняй через facts.remember.',
+    '- Опирайся на досье и биографию персонажей: пол, раса, класс, прошлое, цели и особенности должны влиять на их речь, поступки и отношение к игроку.',
+    '- Диалоги и монологи пиши объёмно и характерно: у каждого голоса свой словарь, ритм, паузы, оговорки и подтекст. Не ограничивайся одной репликой и не превращай разговор в обмен сухими сообщениями.',
+    '- Сцена должна быть насыщенной: несколько абзацев, сенсорные детали (звук, свет, запах, текстура), микрожесты, внутренние реакции и последствия. Избегай пересказа и односложных описаний.',
     `Доступные инструменты: ${toolNames}.`,
     toolProtocol(tools),
-    'Порядок работы: риск? → dice.roll (СЛ 10 легко, 15 трудно, 20 почти невозможно) → другие изменения → проза → choices.offer.',
+    'Порядок работы: риск? → dice.roll / npc.check (СЛ 10 легко, 15 трудно, 20 почти невозможно) → другие изменения → проза → choices.offer.',
     'Пиши прозу один раз — в последнем сообщении вместе с choices.offer. В сообщениях с бросками и изменениями прозы быть не должно.',
     'Не выводи вызовы инструментов, JSON и служебные пометки в тексте сцены — интерфейс покажет их отдельно.',
     'Не перечисляй варианты действий в прозе: их передаёт choices.offer.',

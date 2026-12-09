@@ -1,5 +1,6 @@
 import type { ChatMessage, ToolContext, ToolDefinition, ToolInvocation } from './chat'
 import type {
+  CharacterBio,
   Choice,
   FactKind,
   FlagValue,
@@ -10,6 +11,44 @@ import type {
 } from './types'
 
 const FACT_KINDS: readonly FactKind[] = ['world', 'npc', 'item', 'event']
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+}
+
+function asOptionalString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed : undefined
+}
+
+function parseStats(value: unknown): Record<string, number> | undefined {
+  const result: Record<string, number> = {}
+  for (const [name, raw] of Object.entries(asRecord(value))) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      result[name.trim()] = Math.max(1, Math.min(30, Math.round(raw)))
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
+
+function mergeBio(existing: CharacterBio | undefined, value: unknown): CharacterBio | undefined {
+  const patch = asRecord(value)
+  if (Object.keys(patch).length === 0) return existing
+  const merged: CharacterBio = { ...(existing ?? {}) }
+  for (const key of ['gender', 'race', 'className', 'age', 'appearance', 'personality', 'background', 'goal', 'notes'] as const) {
+    const next = asOptionalString(patch[key]) ?? asOptionalString(patch[key === 'className' ? 'class' : key])
+    if (next !== undefined) merged[key] = next
+  }
+  if (Array.isArray(patch.traits)) {
+    const traits = patch.traits
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim())
+      .slice(0, 12)
+    if (traits.length > 0) merged.traits = traits
+  }
+  return Object.values(merged).some((entry) => entry !== undefined) ? merged : undefined
+}
 
 function asString(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`Поле «${field}» должно быть непустой строкой`)
@@ -193,6 +232,129 @@ export const characterUpdate: ToolDefinition = {
   },
 }
 
+/** Adds or corrects the player's structured biography during play. */
+export const characterProfile: ToolDefinition = {
+  name: 'character.profile',
+  description:
+    'Set or refine the player character’s structured biography (gender, race, class, age, appearance, personality, ' +
+    'background, goal, traits). Use it when the story reveals or changes who the hero is.',
+  parameters: {
+    type: 'object',
+    properties: {
+      profile: {
+        type: 'object',
+        properties: {
+          gender: { type: 'string' },
+          race: { type: 'string' },
+          className: { type: 'string', description: 'Class or trade' },
+          age: { type: 'string' },
+          appearance: { type: 'string' },
+          personality: { type: 'string' },
+          background: { type: 'string' },
+          goal: { type: 'string' },
+          traits: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
+    required: ['profile'],
+  },
+  run(args, context) {
+    const character = context.state.character
+    character.profile = mergeBio(character.profile, args.profile)
+    return { character: { ...character, stats: { ...character.stats } } }
+  },
+}
+
+/**
+ * Level-up is earned in the story, not granted by the player. The narrator calls
+ * this after a milestone; stats grow from the biography, and HP grows with level.
+ */
+export const characterLevelUp: ToolDefinition = {
+  name: 'character.level_up',
+  description:
+    'Raise the player character’s level after a real milestone (a completed arc, a hard victory, a meaningful vow). ' +
+    'Increase attributes that fit the updated biography. Never raise more than one level at a time.',
+  parameters: {
+    type: 'object',
+    properties: {
+      levels: { type: 'integer', description: 'Usually 1' },
+      statIncreases: {
+        type: 'object',
+        description: 'Attribute increments, e.g. {"Сила": 1, "Воля": 1}',
+      },
+      hpBonus: { type: 'integer', description: 'Extra max HP beyond the automatic growth' },
+      reason: { type: 'string' },
+    },
+  },
+  run(args, context) {
+    const character = context.state.character
+    const levels = Math.max(1, Math.min(3, Math.round(asNumber(args.levels, 'levels', 1))))
+    character.level = Math.min(40, character.level + levels)
+    const bonus = typeof args.hpBonus === 'number' ? Math.round(args.hpBonus) : 0
+    character.maxHp = Math.max(1, character.maxHp + 3 * levels + Math.max(0, bonus))
+    character.hp = character.maxHp
+    const increases = asRecord(args.statIncreases)
+    for (const [name, raw] of Object.entries(increases)) {
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) continue
+      const current = character.stats[name] ?? 10
+      character.stats[name] = Math.max(1, Math.min(30, current + Math.round(raw)))
+    }
+    return { level: character.level, maxHp: character.maxHp, character: { ...character, stats: { ...character.stats } } }
+  },
+}
+
+/**
+ * A rest restores the party and repairs carried equipment. Time passes, so a
+ * long rest costs the world something; the narrator decides what wakes them.
+ */
+export const restTake: ToolDefinition = {
+  name: 'rest.take',
+  description:
+    'Take a short or long rest: restores the player and party HP, repairs broken gear and advances the clock. ' +
+    'Call it when the player sleeps, camps or spends a quiet hour tending wounds.',
+  parameters: {
+    type: 'object',
+    properties: {
+      hours: { type: 'integer', description: '1 for a short rest, 8 for a night' },
+      reason: { type: 'string' },
+    },
+    required: ['hours'],
+  },
+  run(args, context) {
+    const hours = Math.max(0.5, Math.min(24, Number(args.hours) || 1))
+    const minutes = Math.round(hours * 60)
+    const state = context.state
+    const total = state.clock.minute + minutes
+    state.clock.day += Math.floor(total / (24 * 60))
+    state.clock.minute = total % (24 * 60)
+
+    state.character.hp = state.character.maxHp
+    const repaired: string[] = []
+    for (const item of state.inventory) {
+      if (!item.tags) continue
+      const before = item.tags.length
+      item.tags = item.tags.filter((tag) => !/сломан|поврежд|broken|damaged/i.test(tag))
+      if (item.tags.length !== before) repaired.push(item.name)
+      if (item.tags.length === 0) delete item.tags
+    }
+    const healedParty: string[] = []
+    for (const npc of state.npcs) {
+      if (!npc.party || !npc.alive) continue
+      const maxHp = npc.maxHp ?? npc.hp
+      if (maxHp !== undefined) npc.hp = maxHp
+      healedParty.push(npc.name)
+    }
+    return {
+      hours,
+      clock: formatClock(state.clock.day, state.clock.minute),
+      hp: state.character.hp,
+      maxHp: state.character.maxHp,
+      repaired,
+      healedParty,
+    }
+  },
+}
+
 export const factsRemember: ToolDefinition = {
   name: 'facts.remember',
   description: 'Store a fact about the world that must survive future turns (an NPC name, a promise, a discovered secret).',
@@ -244,8 +406,8 @@ export const worldMove: ToolDefinition = {
 export const npcUpdate: ToolDefinition = {
   name: 'npc.update',
   description:
-    'Create or update a non-player character the player has met: role, attitude and a note that must survive future turns. ' +
-    'Use the same name to update an existing NPC.',
+    'Create or update a non-player character the player has met: role, attitude, relationship, structured bio, stats, ' +
+    'party membership and life state. Use the same name to update an existing NPC. Dead NPCs must be marked alive=false.',
   parameters: {
     type: 'object',
     properties: {
@@ -255,7 +417,36 @@ export const npcUpdate: ToolDefinition = {
         type: 'integer',
         description: 'How they feel about the player: −2 hostile, 0 neutral, +2 allied',
       },
-      notes: { type: 'string', description: 'What the player learned or promised' },
+      relationship: {
+        type: 'string',
+        description:
+          'Relationship with the player: друг, возлюбленная, жена, муж, любовница, любовник, бывшая, бывший, наставник, соперник, враг, должник…',
+      },
+      notes: { type: 'string', description: 'What the player learned, promised or owes' },
+      profile: {
+        type: 'object',
+        description: 'Structured bio: gender, race, className, age, appearance, personality, background, goal, traits[]',
+        properties: {
+          gender: { type: 'string' },
+          race: { type: 'string' },
+          className: { type: 'string', description: 'Class or trade' },
+          age: { type: 'string' },
+          appearance: { type: 'string' },
+          personality: { type: 'string' },
+          background: { type: 'string' },
+          goal: { type: 'string' },
+          traits: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      level: { type: 'integer' },
+      hpDelta: { type: 'integer', description: 'Damage (negative) or healing (positive)' },
+      maxHp: { type: 'integer' },
+      stats: {
+        type: 'object',
+        description: 'Attribute values 3–18, e.g. {"Сила": 12, "Ловкость": 10}',
+      },
+      party: { type: 'boolean', description: 'Whether the NPC travels with the player' },
+      alive: { type: 'boolean' },
     },
     required: ['name'],
   },
@@ -264,12 +455,34 @@ export const npcUpdate: ToolDefinition = {
     const attitude = args.attitude === undefined ? undefined : Math.max(-2, Math.min(2, Math.round(asNumber(args.attitude, 'attitude'))))
     const role = typeof args.role === 'string' ? args.role.trim() : ''
     const notes = typeof args.notes === 'string' ? args.notes.trim() : ''
+    const relationship = asOptionalString(args.relationship)
+    const stats = parseStats(args.stats)
+    const bio = mergeBio(undefined, args.profile)
 
     const existing = context.state.npcs.find((npc) => npc.name.toLowerCase() === name.toLowerCase())
     if (existing) {
       if (role) existing.role = role
       if (attitude !== undefined) existing.attitude = attitude
       if (notes) existing.notes = notes
+      if (relationship) existing.relationship = relationship
+      if (stats) existing.stats = { ...(existing.stats ?? {}), ...stats }
+      if (args.profile !== undefined) existing.profile = mergeBio(existing.profile, args.profile)
+      if (typeof args.level === 'number') existing.level = Math.max(1, Math.round(args.level))
+      if (typeof args.maxHp === 'number') existing.maxHp = Math.max(1, Math.round(args.maxHp))
+      if (typeof args.hpDelta === 'number') {
+        const maxHp = existing.maxHp ?? existing.hp ?? 10
+        const current = existing.hp ?? maxHp
+        existing.hp = Math.max(0, Math.min(maxHp, current + Math.round(args.hpDelta)))
+        if (existing.hp === 0) existing.alive = false
+      }
+      if (typeof args.party === 'boolean') existing.party = args.party && existing.alive !== false
+      if (typeof args.alive === 'boolean') {
+        existing.alive = args.alive
+        if (!args.alive) {
+          existing.party = false
+          existing.hp = 0
+        }
+      }
       existing.updatedTurn = context.state.turn + 1
       return { npc: { ...existing } }
     }
@@ -278,11 +491,101 @@ export const npcUpdate: ToolDefinition = {
       name,
       ...(role ? { role } : {}),
       attitude: attitude ?? 0,
+      ...(relationship ? { relationship } : {}),
+      ...(bio ? { profile: bio } : {}),
+      ...(stats ? { stats } : {}),
+      ...(typeof args.level === 'number' ? { level: Math.max(1, Math.round(args.level)) } : {}),
+      ...(typeof args.maxHp === 'number' ? { maxHp: Math.max(1, Math.round(args.maxHp)) } : {}),
+      party: args.party === true,
+      alive: args.alive !== false,
       ...(notes ? { notes } : {}),
       updatedTurn: context.state.turn + 1,
     }
     context.state.npcs.push(npc)
     return { npc: { ...npc } }
+  },
+}
+
+/** Sets how an existing NPC is related to the player. */
+export const npcRelationship: ToolDefinition = {
+  name: 'npc.relationship',
+  description:
+    'Set or change the player’s relationship with a known NPC. Use exact words such as друг, жена, муж, любовница, ' +
+    'любовник, бывшая, бывший, наставник, соперник, враг. This is shown next to the NPC and used in scenes.',
+  parameters: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      relationship: { type: 'string' },
+      notes: { type: 'string' },
+    },
+    required: ['name', 'relationship'],
+  },
+  run(args, context) {
+    const name = asString(args.name, 'name')
+    const relationship = asString(args.relationship, 'relationship')
+    const npc = context.state.npcs.find((entry) => entry.name.toLowerCase() === name.toLowerCase())
+    if (!npc) throw new Error(`Знакомый «${name}» ещё не встречался`)
+    npc.relationship = relationship
+    const notes = asOptionalString(args.notes)
+    if (notes) npc.notes = notes
+    npc.updatedTurn = context.state.turn + 1
+    return { npc: { ...npc } }
+  },
+}
+
+/** Adds an NPC to the party or removes them from it. */
+export const partySet: ToolDefinition = {
+  name: 'party.set',
+  description:
+    'Add a known NPC to the player’s party or remove them. Party members travel with the player, show their stats and make saving throws.',
+  parameters: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      inParty: { type: 'boolean' },
+    },
+    required: ['name', 'inParty'],
+  },
+  run(args, context) {
+    const name = asString(args.name, 'name')
+    const inParty = args.inParty === true
+    const npc = context.state.npcs.find((entry) => entry.name.toLowerCase() === name.toLowerCase())
+    if (!npc) throw new Error(`Знакомый «${name}» ещё не встречался`)
+    if (inParty && !npc.alive) throw new Error(`«${name}» погиб и не может вступить в команду`)
+    npc.party = inParty
+    npc.updatedTurn = context.state.turn + 1
+    return { npc: { ...npc }, party: context.state.npcs.filter((entry) => entry.party && entry.alive).map((entry) => entry.name) }
+  },
+}
+
+/** A saving throw for an NPC, using their own stats when known. */
+export const npcCheck: ToolDefinition = {
+  name: 'npc.check',
+  description:
+    'Roll a d20 saving throw for an NPC. Always call it before narrating whether a companion or acquaintance ' +
+    'resists danger, keeps their nerve, lies convincingly or notices something. Uses the NPC’s stats; unknown stats count as 10.',
+  parameters: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      stat: { type: 'string', description: 'Attribute name, e.g. Воля or Ловкость' },
+      dc: { type: 'integer' },
+      reason: { type: 'string' },
+    },
+    required: ['name', 'stat', 'dc'],
+  },
+  run(args, context) {
+    const name = asString(args.name, 'name')
+    const stat = asString(args.stat, 'stat')
+    const dc = Math.round(asNumber(args.dc, 'dc'))
+    const npc = context.state.npcs.find((entry) => entry.name.toLowerCase() === name.toLowerCase())
+    if (!npc) throw new Error(`Знакомый «${name}» ещё не встречался`)
+    const attribute = npc.stats?.[stat] ?? 10
+    const modifier = statModifier(attribute)
+    const d20 = 1 + Math.floor(context.rng() * 20)
+    const total = d20 + modifier
+    return { name, stat, attribute, d20, modifier, total, dc, success: total >= dc, alive: npc.alive }
   },
 }
 
@@ -444,10 +747,10 @@ const BASE_TOOLS: ToolDefinition[] = [
   worldMove,
 ]
 
-const DICE_TOOLS: ToolDefinition[] = [diceRoll]
-const STAT_TOOLS: ToolDefinition[] = [characterUpdate]
+const DICE_TOOLS: ToolDefinition[] = [diceRoll, npcCheck]
+const STAT_TOOLS: ToolDefinition[] = [characterUpdate, characterProfile, characterLevelUp]
 const INVENTORY_TOOLS: ToolDefinition[] = [inventoryAdd, inventoryRemove, inventoryList]
-const WORLD_TOOLS: ToolDefinition[] = [npcUpdate, questLog, worldFlag, advanceTime]
+const WORLD_TOOLS: ToolDefinition[] = [npcUpdate, npcRelationship, partySet, restTake, questLog, worldFlag, advanceTime]
 
 /** Modules are just tool subsets: disabled modules are invisible to the model. */
 export function selectTools(modules: ToolModules): ToolDefinition[] {
