@@ -133,11 +133,7 @@ fn normalize_tool_call(call: &Value, index: usize) -> Value {
         return call.clone();
     }
     let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
-    let arguments = call
-        .get("arguments")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("{}");
+    let arguments = arguments_text(call.get("arguments"));
     let id = call
         .get("id")
         .and_then(Value::as_str)
@@ -149,6 +145,174 @@ fn normalize_tool_call(call: &Value, index: usize) -> Value {
         "type": "function",
         "function": { "name": name, "arguments": arguments }
     })
+}
+
+/// OpenAI expects tool arguments as a JSON string, but some local servers and
+/// templates send an object or an already-encoded value.
+fn arguments_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
+        Some(Value::Null) | None => "{}".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Reads either the nested OpenAI shape or the flat `{name, arguments}` shape
+/// used by several templates.
+fn tool_call_from_value(value: &Value, index: usize) -> Option<ToolCall> {
+    let function = value.get("function").unwrap_or(value);
+    let name = function.get("name").and_then(Value::as_str)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("call_{index}"));
+    Some(ToolCall {
+        id,
+        name: name.to_string(),
+        arguments: arguments_text(function.get("arguments")),
+    })
+}
+
+/// Models whose template has no native tool channel often imitate the call as
+/// `choices.offer({...})` or `dice.roll({...})`. Lift those calls out too so the
+/// engine can execute them instead of showing protocol noise to the player.
+fn extract_inline_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(relative) = text[cursor..].find('(') else {
+            break;
+        };
+        let open = cursor + relative;
+        let mut name_start = open;
+        while name_start > cursor {
+            let byte = bytes[name_start - 1];
+            if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' {
+                name_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let name = &text[name_start..open];
+        if name.is_empty() || !name.contains('.') || name.starts_with('.') || name.ends_with('.') {
+            cleaned.push_str(&text[cursor..=open]);
+            cursor = open + 1;
+            continue;
+        }
+
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut close: Option<usize> = None;
+        for (offset, character) in text[open..].char_indices() {
+            if offset == 0 {
+                if character == '(' {
+                    depth = 1;
+                }
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match character {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(open + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(close) = close {
+            let inner = text[open + 1..close].trim();
+            if let Ok(value) = serde_json::from_str::<Value>(inner) {
+                cleaned.push_str(&text[cursor..name_start]);
+                calls.push(ToolCall {
+                    id: format!("call_{}", calls.len()),
+                    name: name.to_string(),
+                    arguments: value.to_string(),
+                });
+                cursor = close + 1;
+                continue;
+            }
+        }
+
+        cleaned.push_str(&text[cursor..=open]);
+        cursor = open + 1;
+    }
+
+    cleaned.push_str(&text[cursor..]);
+    (cleaned.trim().to_string(), calls)
+}
+
+/// Hermes and Qwen templates sometimes put calls in the content as
+/// `<tool_call>{"name":…,"arguments":…}</tool_call>` instead of `tool_calls`.
+/// Extract them so such models are not silently played as narration-only.
+fn extract_text_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut rest = text;
+
+    while let Some(start) = rest.find("<tool_call>") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else {
+            cleaned.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let payload = after[..end].trim();
+        let payload = payload
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        let mut values: Vec<Value> = Vec::new();
+        if let Ok(value) = serde_json::from_str::<Value>(payload) {
+            if let Some(items) = value.get("tool_calls").and_then(Value::as_array) {
+                values.extend(items.iter().cloned());
+            } else {
+                values.push(value);
+            }
+        } else {
+            // Some templates put several calls, one JSON object per line.
+            for line in payload.lines() {
+                if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+                    values.push(value);
+                }
+            }
+        }
+        for value in values {
+            if let Some(call) = tool_call_from_value(&value, calls.len()) {
+                calls.push(call);
+            }
+        }
+        rest = &after[end + "</tool_call>".len()..];
+    }
+    cleaned.push_str(rest);
+    let (cleaned, inline) = extract_inline_tool_calls(&cleaned);
+    calls.extend(inline);
+    (cleaned.trim().to_string(), calls)
 }
 
 fn truncate(text: &str) -> String {
@@ -405,8 +569,8 @@ pub async fn provider_chat(
                                 slot.name = name.to_string();
                             }
                         }
-                        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                            slot.arguments.push_str(arguments);
+                        if let Some(arguments) = function.get("arguments") {
+                            slot.arguments.push_str(&arguments_text(Some(arguments)));
                         }
                     }
                 }
@@ -423,28 +587,10 @@ pub async fn provider_chat(
                         text.push_str(content);
                     }
                     if let Some(items) = message.get("tool_calls").and_then(Value::as_array) {
-                        for item in items {
-                            let function = item.get("function");
-                            calls.insert(
-                                calls.len(),
-                                ToolCall {
-                                    id: item
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    name: function
-                                        .and_then(|f| f.get("name"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                    arguments: function
-                                        .and_then(|f| f.get("arguments"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("{}")
-                                        .to_string(),
-                                },
-                            );
+                        for (index, item) in items.iter().enumerate() {
+                            if let Some(call) = tool_call_from_value(item, index) {
+                                calls.insert(calls.len(), call);
+                            }
                         }
                     }
                 }
@@ -455,6 +601,17 @@ pub async fn provider_chat(
             if text.is_empty() && calls.is_empty() {
                 return Err(format!("Провайдер вернул пустой ответ: {}", truncate(&raw)));
             }
+        }
+    }
+
+    // Templates that cannot use the native tool channel still emit the same
+    // call as text. Lift those calls out of the prose and execute them.
+    let (clean_text, text_calls) = extract_text_tool_calls(&text);
+    if !text_calls.is_empty() {
+        text = clean_text;
+        let offset = calls.len();
+        for (index, call) in text_calls.into_iter().enumerate() {
+            calls.insert(offset + index, call);
         }
     }
 
@@ -546,4 +703,39 @@ pub async fn provider_probe_tools(config: ProviderConfig) -> Result<bool, String
         .unwrap_or(false);
 
     Ok(has_calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifts_hermes_text_tool_calls_out_of_prose() {
+        let raw = "Ты входишь в зал.\n<tool_call>{\"name\":\"dice.roll\",\"arguments\":{\"stat\":\"Сила\",\"dc\":12}}</tool_call>";
+        let (text, calls) = extract_text_tool_calls(raw);
+        assert_eq!(text, "Ты входишь в зал.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "dice.roll");
+        assert!(calls[0].arguments.contains("Сила"));
+    }
+
+    #[test]
+    fn accepts_object_arguments() {
+        let value = serde_json::json!({
+            "function": { "name": "choices.offer", "arguments": { "options": ["a", "b"] } }
+        });
+        let call = tool_call_from_value(&value, 0).expect("call");
+        assert_eq!(call.name, "choices.offer");
+        assert!(call.arguments.contains("options"));
+    }
+
+    #[test]
+    fn lifts_inline_function_style_calls() {
+        let raw = "Ты выходишь к реке.\nchoices.offer({\n  \"options\": [{\"text\": \"A\"}, {\"text\": \"B\"}]\n})";
+        let (text, calls) = extract_text_tool_calls(raw);
+        assert_eq!(text, "Ты выходишь к реке.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "choices.offer");
+        assert!(calls[0].arguments.contains("\"A\""));
+    }
 }

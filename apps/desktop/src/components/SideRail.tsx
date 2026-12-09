@@ -122,6 +122,11 @@ export function SideRail({ t, screen, onNavigate, onAction, theme, version, mobi
                 <span>{t('menu.importBook')}</span>
                 <kbd>Ctrl+O</kbd>
               </button>
+              <button type="button" className="sidemenu__item" onClick={() => run('copy_setup')}>
+                <span>{t('menu.copySetup')}</span>
+              </button>
+
+              <p className="sidemenu__section">{t('menu.game')}</p>
               <button type="button" className="sidemenu__item" onClick={() => run('save')}>
                 <span>{t('menu.save')}</span>
                 <kbd>Ctrl+S</kbd>
@@ -133,7 +138,7 @@ export function SideRail({ t, screen, onNavigate, onAction, theme, version, mobi
                 <span>{t('menu.proceed')}</span>
               </button>
 
-              <p className="sidemenu__section">{t('nav.settings')}</p>
+              <p className="sidemenu__section">{t('menu.sections')}</p>
               {(['library', 'game', 'settings'] as const).map((target) => (
                 <button
                   key={target}
@@ -166,7 +171,7 @@ export function SideRail({ t, screen, onNavigate, onAction, theme, version, mobi
               <button type="button" className="sidemenu__item" onClick={() => run('about')}>
                 <span>{t('menu.about')}</span>
               </button>
-              <button type="button" className="sidemenu__item sidemenu__item--danger" onClick={() => run('quit')}>
+              <button type="button" className="sidemenu__item" onClick={() => run('quit')}>
                 <span>{t('menu.quit')}</span>
               </button>
             </div>

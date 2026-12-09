@@ -6,7 +6,7 @@
 //! starts the OpenAI-compatible server itself.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -85,7 +85,7 @@ pub struct DownloadProgress {
     pub message: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSuggestion {
     pub id: String,
@@ -425,9 +425,27 @@ fn download_finished(
     );
 }
 
+fn content_range_total(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get("content-range")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit('/').next())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+fn partial_size(destination: &Path) -> u64 {
+    std::fs::metadata(destination).map(|meta| meta.len()).unwrap_or(0)
+}
+
 /// Streams `url` into `destination` while emitting speed, percentage and ETA.
 /// The transfer owns an `AtomicBool` in `DownloadState`, so the interface can
 /// cancel it and keep running in the background when its panel is unmounted.
+///
+/// Hugging Face redirects large files to a CDN that sometimes closes the body
+/// mid-transfer ("error decoding response body"). A single dropped connection
+/// used to throw away gigabytes of progress, so every attempt resumes from the
+/// bytes already on disk; partial files are kept for a later retry.
 async fn download(
     app: &AppHandle,
     kind: &str,
@@ -435,6 +453,8 @@ async fn download(
     url: &str,
     destination: &Path,
 ) -> Result<(), String> {
+    const MAX_ATTEMPTS: u32 = 6;
+
     let flag = Arc::new(AtomicBool::new(false));
     if let Some(state) = app.try_state::<DownloadState>() {
         if let Ok(mut map) = state.0.lock() {
@@ -450,60 +470,156 @@ async fn download(
         }
     };
 
-    let response = match client.get(url).send().await {
-        Ok(response) => response,
-        Err(error) => {
-            let message = format!("Не удалось скачать {name}: {error}");
-            download_finished(app, kind, name, 0, 0, "error", Some(message.clone()));
-            return Err(message);
-        }
-    };
-    if !response.status().is_success() {
-        let message = format!("{name}: HTTP {}", response.status().as_u16());
-        download_finished(app, kind, name, 0, 0, "error", Some(message.clone()));
-        return Err(message);
-    }
+    let mut received = partial_size(destination);
+    let mut total: u64 = 0;
+    let mut last_error = String::new();
 
-    let total = response.content_length().unwrap_or(0);
-    let mut file = match File::create(destination) {
-        Ok(file) => file,
-        Err(error) => {
-            download_finished(app, kind, name, 0, total, "error", Some(error.to_string()));
-            return Err(error.to_string());
-        }
-    };
-    let mut received: u64 = 0;
-    let mut stream = response.bytes_stream();
-    let mut last_emit = std::time::Instant::now();
-    let mut window_bytes: u64 = 0;
-    let mut cancelled = false;
-    let mut failure: Option<String> = None;
-
-    while let Some(chunk) = stream.next().await {
+    for attempt in 1..=MAX_ATTEMPTS {
         if flag.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
+            let _ = std::fs::remove_file(destination);
+            download_finished(app, kind, name, received, total, "cancelled", None);
+            return Err("Загрузка отменена".to_string());
         }
-        let bytes = match chunk {
-            Ok(bytes) => bytes,
+
+        let mut request = client.get(url);
+        if received > 0 {
+            request = request.header("Range", format!("bytes={received}-"));
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
             Err(error) => {
-                failure = Some(format!("Обрыв загрузки: {error}"));
-                break;
+                last_error = format!("Не удалось скачать {name}: {error}");
+                if attempt < MAX_ATTEMPTS {
+                    tauri::async_runtime::spawn_blocking(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                    })
+                    .await
+                    .ok();
+                    continue;
+                }
+                download_finished(app, kind, name, received, total, "error", Some(last_error.clone()));
+                return Err(last_error);
             }
         };
-        if let Err(error) = file.write_all(&bytes) {
-            failure = Some(error.to_string());
-            break;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            // The bytes on disk already cover the whole file.
+            download_finished(app, kind, name, received, received.max(total), "done", None);
+            return Ok(());
         }
-        received += bytes.len() as u64;
-        window_bytes += bytes.len() as u64;
-        if last_emit.elapsed().as_millis() > 200 {
-            let elapsed = last_emit.elapsed().as_secs_f64().max(0.001);
-            let speed = (window_bytes as f64 / elapsed) as u64;
-            let remaining = total.saturating_sub(received);
-            let eta = if speed > 0 { remaining / speed } else { 0 };
-            last_emit = std::time::Instant::now();
-            window_bytes = 0;
+        if !status.is_success() {
+            let message = format!("{name}: HTTP {}", status.as_u16());
+            // A 5xx may be a temporary CDN failure; a 4xx will not improve.
+            if status.is_server_error() && attempt < MAX_ATTEMPTS {
+                last_error = message;
+                tauri::async_runtime::spawn_blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                })
+                .await
+                .ok();
+                continue;
+            }
+            download_finished(app, kind, name, received, total, "error", Some(message.clone()));
+            return Err(message);
+        }
+
+        let ranged = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        total = content_range_total(&response).unwrap_or_else(|| {
+            let length = response.content_length().unwrap_or(0);
+            if ranged && received > 0 {
+                received + length
+            } else {
+                length
+            }
+        });
+        if !ranged && received > 0 {
+            // The server ignored Range: start the file over instead of appending.
+            received = 0;
+        }
+        let mut file = match if received > 0 {
+            OpenOptions::new().append(true).open(destination)
+        } else {
+            File::create(destination)
+        } {
+            Ok(file) => file,
+            Err(error) => {
+                download_finished(app, kind, name, received, total, "error", Some(error.to_string()));
+                return Err(error.to_string());
+            }
+        };
+
+        let mut stream = response.bytes_stream();
+        let mut last_emit = std::time::Instant::now();
+        let mut window_bytes: u64 = 0;
+        let mut cancelled = false;
+        let mut failure: Option<String> = None;
+
+        while let Some(chunk) = stream.next().await {
+            if flag.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failure = Some(format!("Обрыв загрузки: {error}"));
+                    break;
+                }
+            };
+            if let Err(error) = file.write_all(&bytes) {
+                failure = Some(error.to_string());
+                break;
+            }
+            received += bytes.len() as u64;
+            window_bytes += bytes.len() as u64;
+            if last_emit.elapsed().as_millis() > 200 {
+                let elapsed = last_emit.elapsed().as_secs_f64().max(0.001);
+                let speed = (window_bytes as f64 / elapsed) as u64;
+                let remaining = total.saturating_sub(received);
+                let eta = if speed > 0 { remaining / speed } else { 0 };
+                last_emit = std::time::Instant::now();
+                window_bytes = 0;
+                emit_download(
+                    app,
+                    DownloadProgress {
+                        kind: kind.to_string(),
+                        name: name.to_string(),
+                        received,
+                        total,
+                        speed_bps: speed,
+                        eta_secs: eta,
+                        status: "active".to_string(),
+                        message: None,
+                    },
+                );
+            }
+        }
+
+        let _ = file.flush();
+        drop(file);
+
+        if cancelled {
+            let _ = std::fs::remove_file(destination);
+            download_finished(app, kind, name, received, total, "cancelled", None);
+            return Err("Загрузка отменена".to_string());
+        }
+        if let Some(error) = failure {
+            last_error = error;
+        } else if total > 0 && received < total {
+            last_error = format!(
+                "Загрузка прервалась на {} из {} байт",
+                received, total
+            );
+        } else if total == 0 && received == 0 {
+            last_error = "Сервер вернул пустой файл".to_string();
+        } else {
+            download_finished(app, kind, name, received, total, "done", None);
+            return Ok(());
+        }
+
+        if attempt < MAX_ATTEMPTS {
+            // Keep the partial file: the next attempt continues from `received`.
             emit_download(
                 app,
                 DownloadProgress {
@@ -511,31 +627,23 @@ async fn download(
                     name: name.to_string(),
                     received,
                     total,
-                    speed_bps: speed,
-                    eta_secs: eta,
+                    speed_bps: 0,
+                    eta_secs: 0,
                     status: "active".to_string(),
-                    message: None,
+                    message: Some(format!("Соединение оборвалось, продолжаю с {attempt}/{}", MAX_ATTEMPTS)),
                 },
             );
+            tauri::async_runtime::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            })
+            .await
+            .ok();
         }
     }
 
-    let _ = file.flush();
-    drop(file);
-
-    if cancelled {
-        let _ = std::fs::remove_file(destination);
-        download_finished(app, kind, name, received, total, "cancelled", None);
-        return Err("Загрузка отменена".to_string());
-    }
-    if let Some(error) = failure {
-        let _ = std::fs::remove_file(destination);
-        download_finished(app, kind, name, received, total, "error", Some(error.clone()));
-        return Err(error);
-    }
-
-    download_finished(app, kind, name, received, total, "done", None);
-    Ok(())
+    last_error.push_str(". Частичный файл сохранён — нажмите «Скачать» ещё раз, чтобы продолжить.");
+    download_finished(app, kind, name, received, total, "error", Some(last_error.clone()));
+    Err(last_error)
 }
 
 /// Sets the cancel flag for a running transfer. Returns false when it already
@@ -656,12 +764,7 @@ struct GitHubRelease {
     assets: Vec<GitHubAsset>,
 }
 
-async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
-    let suffix = asset_suffix(!probe_hardware().gpus.is_empty());
-    if suffix.is_empty() {
-        return Err("Для этой платформы нет готовой сборки llama.cpp".to_string());
-    }
-
+async fn latest_llama_release() -> Result<GitHubRelease, String> {
     let releases: Vec<GitHubRelease> = http_client()?
         .get(format!(
             "https://api.github.com/repos/{LLAMA_REPO}/releases?per_page=1"
@@ -672,9 +775,19 @@ async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
         .json()
         .await
         .map_err(|error| format!("GitHub: {error}"))?;
-    let release = releases
-        .first()
-        .ok_or_else(|| "У llama.cpp нет релизов".to_string())?;
+    releases
+        .into_iter()
+        .next()
+        .ok_or_else(|| "У llama.cpp нет релизов".to_string())
+}
+
+async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
+    let suffix = asset_suffix(!probe_hardware().gpus.is_empty());
+    if suffix.is_empty() {
+        return Err("Для этой платформы нет готовой сборки llama.cpp".to_string());
+    }
+
+    let release = latest_llama_release().await?;
     let asset = release
         .assets
         .iter()
@@ -688,8 +801,13 @@ async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
     }
     std::fs::create_dir_all(&engine_dir).map_err(|error| error.to_string())?;
 
+    // Download into a `.part` file so an interrupted transfer can resume and a
+    // failed archive never looks like a valid engine.
+    let partial = runtime.join(format!("{}.part", asset.name));
     let archive = runtime.join(&asset.name);
-    download(app, "engine", &asset.name, &asset.browser_download_url, &archive).await?;
+    download(app, "engine", &asset.name, &asset.browser_download_url, &partial).await?;
+    let _ = std::fs::remove_file(&archive);
+    std::fs::rename(&partial, &archive).map_err(|error| error.to_string())?;
     extract(&archive, &engine_dir)?;
     let _ = std::fs::remove_file(&archive);
 
@@ -705,75 +823,48 @@ async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
     })
 }
 
-/// ik_llama.cpp publishes source only. Build it when the toolchain is present.
-fn install_ik(app: &AppHandle) -> Result<EngineInfo, String> {
-    let runtime = runtime_dir(app)?;
-    let source = runtime.join("ik_llama.cpp");
-    if !source.exists() {
-        let status = hidden_command("git")
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "https://github.com/ikawrakow/ik_llama.cpp.git",
-            ])
-            .arg(&source)
-            .status()
-            .map_err(|error| format!("Нужен git: {error}"))?;
-        if !status.success() {
-            return Err("git clone завершился с ошибкой".to_string());
-        }
+/// Version string reported by the installed `llama-server` binary.
+fn llama_version(path: &Path) -> Option<String> {
+    let output = hidden_command(path.to_str()?).arg("--version").output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let text = if stdout.trim().is_empty() { stderr } else { stdout };
+    let line = text
+        .lines()
+        .find(|line| line.to_lowercase().contains("version"))
+        .or_else(|| text.lines().next())?;
+    let value = line
+        .split_once(':')
+        .map(|(_, value)| value)
+        .unwrap_or(line)
+        .trim()
+        .to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
     }
-
-    let configure = hidden_command("cmake")
-        .current_dir(&source)
-        .args(["-B", "build", "-DCMAKE_BUILD_TYPE=Release"])
-        .status()
-        .map_err(|error| format!("Нужен cmake и компилятор C++: {error}"))?;
-    if !configure.success() {
-        return Err("cmake не смог настроить сборку ik_llama.cpp".to_string());
-    }
-    let build = hidden_command("cmake")
-        .current_dir(&source)
-        .args(["--build", "build", "--config", "Release", "-j"])
-        .status()
-        .map_err(|error| format!("Сборка ik_llama.cpp: {error}"))?;
-    if !build.success() {
-        return Err("Сборка ik_llama.cpp завершилась с ошибкой".to_string());
-    }
-
-    let server = find_file(&source, &exe("llama-server"))
-        .ok_or_else(|| "После сборки не найден llama-server".to_string())?;
-    Ok(EngineInfo {
-        engine: "ik".to_string(),
-        installed: true,
-        path: Some(server.to_string_lossy().to_string()),
-        running: false,
-        port: None,
-    })
 }
 
-fn engine_root(app: &AppHandle, engine: &str) -> Option<PathBuf> {
+fn engine_root(app: &AppHandle) -> Option<PathBuf> {
     let runtime = runtime_dir(app).ok()?;
-    Some(if engine == "ik" {
-        runtime.join("ik_llama.cpp")
-    } else {
-        runtime.join("llama.cpp")
-    })
+    Some(runtime.join("llama.cpp"))
 }
 
 fn engine_server(app: &AppHandle, engine: &str) -> Option<PathBuf> {
-    let root = engine_root(app, engine)?;
+    if engine != "llama" {
+        return None;
+    }
+    let root = engine_root(app)?;
     find_file(&root, &exe("llama-server"))
 }
 
 #[tauri::command]
 pub async fn engine_install(app: AppHandle, engine: String) -> Result<EngineInfo, String> {
-    if engine == "ik" {
-        install_ik(&app)
-    } else {
-        install_llama(&app).await
+    if engine != "llama" {
+        return Err("Поддерживается только llama.cpp".to_string());
     }
+    install_llama(&app).await
 }
 
 #[tauri::command]
@@ -826,7 +917,7 @@ pub async fn engine_delete(
             }
         }
     }
-    let root = engine_root(&app, &engine);
+    let root = engine_root(&app);
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(root) = root {
             if root.exists() {
@@ -837,6 +928,45 @@ pub async fn engine_delete(
     })
     .await
     .map_err(|error| format!("Удаление движка: {error}"))?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineUpdateInfo {
+    pub current: Option<String>,
+    pub latest: Option<String>,
+    pub update_available: bool,
+}
+
+/// Compares the installed llama-server with the latest GitHub release. The
+/// binary is asked directly, so a manually replaced runtime is reported too.
+#[tauri::command]
+pub async fn engine_update_info(app: AppHandle) -> Result<EngineUpdateInfo, String> {
+    let server_app = app.clone();
+    let server = tauri::async_runtime::spawn_blocking(move || engine_server(&server_app, "llama"))
+        .await
+        .map_err(|error| format!("Поиск движка: {error}"))?
+        .ok_or_else(|| "llama.cpp не установлен".to_string())?;
+
+    let current = tauri::async_runtime::spawn_blocking(move || llama_version(&server))
+        .await
+        .map_err(|error| format!("Версия движка: {error}"))?;
+    let latest = latest_llama_release().await.map(|release| release.tag_name).ok();
+
+    let update_available = match (&current, &latest) {
+        (Some(current), Some(latest)) => {
+            let number = latest.trim_start_matches('b');
+            !(current.contains(latest.as_str()) || current.contains(number))
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    Ok(EngineUpdateInfo {
+        current,
+        latest,
+        update_available,
+    })
 }
 
 #[tauri::command]
@@ -993,6 +1123,27 @@ fn format_params(value: f64) -> String {
     }
 }
 
+/// Human-readable name from a repository id, without the growing suffix soup.
+fn pretty_model_name(id: &str) -> String {
+    let base = id
+        .rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .trim_end_matches("-GGUF")
+        .trim_end_matches("-gguf");
+    let mut value = String::with_capacity(base.len());
+    for character in base.chars() {
+        if character == '-' || character == '_' {
+            if !value.ends_with(' ') {
+                value.push(' ');
+            }
+        } else {
+            value.push(character);
+        }
+    }
+    value.trim().to_string()
+}
+
 fn slug(text: &str) -> String {
     let mut value: String = text
         .chars()
@@ -1082,9 +1233,28 @@ async fn remote_size(client: &reqwest::Client, url: &str) -> u64 {
     0
 }
 
+/// Memory a GGUF may comfortably occupy: weights plus context and the runtime
+/// overhead. RAM and VRAM are pooled because llama.cpp can split a model
+/// between them, but a slice is always reserved for the OS and the KV cache.
+fn model_budget(hardware: &HardwareInfo) -> f64 {
+    hardware.ram_gb * 0.75 + hardware.total_vram_gb * 0.9
+}
+
+#[derive(Clone)]
+struct HfCandidate {
+    label: String,
+    id: String,
+    file: String,
+    known_size: u64,
+    params: String,
+    moe: bool,
+    active: String,
+    url: String,
+    estimate_gb: f64,
+}
+
 async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, String> {
-    let dense_capacity = hardware.ram_gb.max(hardware.total_vram_gb * 1.1);
-    let moe_capacity = (hardware.ram_gb + hardware.total_vram_gb * 0.9).max(dense_capacity);
+    let budget = model_budget(hardware);
     let client = http_client()?;
 
     let mut requests = Vec::new();
@@ -1100,7 +1270,7 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
                     ("filter", "gguf"),
                     ("sort", "downloads"),
                     ("direction", "-1"),
-                    ("limit", "8"),
+                    ("limit", "20"),
                     ("full", "true"),
                 ])
                 .timeout(std::time::Duration::from_secs(20))
@@ -1116,14 +1286,14 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
     }
 
     let results = futures_util::future::join_all(requests).await;
-    let mut suggestions: Vec<ModelSuggestion> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut candidates: Vec<HfCandidate> = Vec::new();
 
     for result in results.into_iter().flatten() {
         let (label, models) = result;
-        for model in models.into_iter().take(4) {
+        let mut family: Vec<HfCandidate> = Vec::new();
+        for model in models.into_iter() {
             let id_lower = model.id.to_lowercase();
-            if ["awq", "gptq", "mlx", "onnx", "imatrix", "lora"]
+            if ["awq", "gptq", "mlx", "onnx", "imatrix", "lora", "coder", "-vl", "vision", "audio"]
                 .iter()
                 .any(|part| id_lower.contains(part))
             {
@@ -1162,85 +1332,164 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
                 String::new()
             };
             let params = format_params(params_value);
-            let url = format!("https://huggingface.co/{}/resolve/main/{}", model.id, file);
-            let size_bytes = if known_size > 0 {
-                known_size
-            } else {
-                remote_size(&client, &url).await
-            };
-            let size_gb = if size_bytes > 0 {
-                (size_bytes as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0
+            // Hugging Face omits blob sizes in search results. Estimate from the
+            // parameter count first, so obviously oversized models are dropped
+            // before any per-file HEAD requests.
+            let estimate_gb = if known_size > 0 {
+                (known_size as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0
             } else {
                 (params_value * 0.65 * 10.0).round() / 10.0
             };
-            let suggestion_id = format!("{}-{}-{}", slug(&model.id), slug(&params), if moe { "moe" } else { "dense" });
-            if seen.contains(&suggestion_id) {
+            if estimate_gb + 2.5 > budget {
                 continue;
             }
-            seen.push(suggestion_id.clone());
-
-            let note = if moe {
-                format!(
-                    "Hugging Face: {label}. MoE — неактивные эксперты можно оставить в RAM, активные слои на GPU. Умеет вызывать инструменты."
-                )
-            } else {
-                format!("Hugging Face: {label}. Умеет вызывать инструменты через шаблон чата (--jinja).")
-            };
-            suggestions.push(ModelSuggestion {
-                id: suggestion_id,
-                name: format!("{label} {params}"),
+            if budget >= 10.0 && estimate_gb < 3.0 {
+                continue;
+            }
+            family.push(HfCandidate {
+                label: label.clone(),
+                id: model.id.clone(),
+                file: file.clone(),
+                known_size,
                 params,
-                quant: "Q4".to_string(),
-                size_gb,
-                url,
-                note,
-                fits: size_gb + 2.0 <= if moe { moe_capacity } else { dense_capacity },
-                recommended: false,
                 moe,
                 active,
-                tool_support: true,
+                url: format!("https://huggingface.co/{}/resolve/main/{}", model.id, file),
+                estimate_gb,
             });
         }
+        // Only a few largest fitting candidates per family need an exact size.
+        family.sort_by(|a, b| b.estimate_gb.total_cmp(&a.estimate_gb));
+        candidates.extend(family.into_iter().take(6));
     }
 
-    if suggestions.is_empty() {
+    // The same repository can match several search hints.
+    let mut requested: Vec<String> = Vec::new();
+    candidates.retain(|candidate| {
+        let key = format!("{}-{}", candidate.id, candidate.file);
+        if requested.contains(&key) {
+            false
+        } else {
+            requested.push(key);
+            true
+        }
+    });
+
+    let resolved = futures_util::future::join_all(candidates.into_iter().map(|candidate| {
+        let client = client.clone();
+        async move {
+            let bytes = if candidate.known_size > 0 {
+                candidate.known_size
+            } else {
+                remote_size(&client, &candidate.url).await
+            };
+            (candidate, bytes)
+        }
+    }))
+    .await;
+
+    let mut families: BTreeMap<String, Vec<ModelSuggestion>> = BTreeMap::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for (candidate, size_bytes) in resolved {
+        let size_gb = if size_bytes > 0 {
+            (size_bytes as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0
+        } else {
+            candidate.estimate_gb
+        };
+        if size_gb <= 0.0 || size_gb + 2.5 > budget {
+            continue;
+        }
+        if budget >= 10.0 && size_gb < 3.0 {
+            continue;
+        }
+        let suggestion_id = format!(
+            "{}-{}-{}",
+            slug(&candidate.id),
+            slug(&candidate.params),
+            if candidate.moe { "moe" } else { "dense" }
+        );
+        if seen.contains(&suggestion_id) {
+            continue;
+        }
+        seen.push(suggestion_id.clone());
+
+        let note = if candidate.moe {
+            format!(
+                "Hugging Face: {}. MoE — неактивные эксперты можно оставить в RAM, активные слои на GPU. Умеет вызывать инструменты.",
+                candidate.label
+            )
+        } else {
+            format!(
+                "Hugging Face: {}. Умеет вызывать инструменты через шаблон чата (--jinja).",
+                candidate.label
+            )
+        };
+        let base_name = pretty_model_name(&candidate.id);
+        let name = if base_name.is_empty() {
+            candidate.label.trim_end_matches(" GGUF").to_string()
+        } else if base_name.to_lowercase().contains(&candidate.params.to_lowercase()) {
+            base_name
+        } else {
+            format!("{base_name} {}", candidate.params)
+        };
+        families.entry(candidate.label).or_default().push(ModelSuggestion {
+            id: suggestion_id,
+            name,
+            params: candidate.params,
+            quant: "Q4".to_string(),
+            size_gb,
+            url: candidate.url,
+            note,
+            fits: true,
+            recommended: false,
+            moe: candidate.moe,
+            active: candidate.active,
+            tool_support: true,
+        });
+    }
+
+    if families.is_empty() {
         return Err("Hugging Face не вернул подходящих GGUF".to_string());
     }
 
-    // Keep the list short: the best fit per family plus a couple of MoE options.
-    suggestions.sort_by(|a, b| a.size_gb.total_cmp(&b.size_gb));
-    suggestions.dedup_by(|a, b| a.name == b.name);
-    let mut best_dense: Option<String> = None;
-    let mut best_moe: Option<String> = None;
-    for model in &suggestions {
-        if !model.fits {
+    let mut suggestions: Vec<ModelSuggestion> = Vec::new();
+    for (_, mut models) in families {
+        models.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
+        let Some(best) = models.first().cloned() else {
             continue;
-        }
-        if model.moe {
-            best_moe = Some(model.id.clone());
-        } else {
-            best_dense = Some(model.id.clone());
+        };
+        let best_size = best.size_gb;
+        suggestions.push(best);
+        // Keep a faster alternative only when it is a real step down, not a
+        // toy model next to a 30B recommendation.
+        if let Some(alt) = models
+            .iter()
+            .find(|model| model.size_gb < best_size * 0.96 && model.size_gb >= (best_size * 0.6).max(3.0))
+        {
+            suggestions.push(alt.clone());
         }
     }
+
+    suggestions.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
+    let best_dense = suggestions.iter().find(|model| !model.moe).map(|model| model.id.clone());
+    let best_moe = suggestions.iter().find(|model| model.moe).map(|model| model.id.clone());
     for model in suggestions.iter_mut() {
         model.recommended = Some(&model.id) == best_dense.as_ref() || Some(&model.id) == best_moe.as_ref();
     }
-    // Keep the recommended entries visible even on a long Hugging Face result.
     suggestions.sort_by(|a, b| {
         b.recommended
             .cmp(&a.recommended)
-            .then(a.size_gb.total_cmp(&b.size_gb))
+            .then(b.size_gb.total_cmp(&a.size_gb))
     });
-    suggestions.truncate(16);
+    suggestions.truncate(14);
     Ok(suggestions)
 }
 
 fn fallback_catalog(hardware: &HardwareInfo) -> Vec<ModelSuggestion> {
-    // Dense models must fit into one memory pool. MoE models are different:
-    // inactive experts can live in system RAM while active layers sit on the
-    // GPU, so their budget is RAM + VRAM.
-    let dense_capacity = hardware.ram_gb.max(hardware.total_vram_gb * 1.1);
-    let moe_capacity = (hardware.ram_gb + hardware.total_vram_gb * 0.9).max(dense_capacity);
+    // Keep the same conservative pool as the live search: weights, context and
+    // the runtime must all fit into RAM plus VRAM.
+    let budget = model_budget(hardware);
     let entries: Vec<(&str, &str, &str, &str, f64, &str, &str, bool, &str)> = vec![
         (
             "qwen2.5-1.5b",
@@ -1354,16 +1603,9 @@ fn fallback_catalog(hardware: &HardwareInfo) -> Vec<ModelSuggestion> {
         ),
     ];
 
-    let mut best: Option<&str> = None;
-    for (id, _, _, _, size, _, _, moe, _) in &entries {
-        let capacity = if *moe { moe_capacity } else { dense_capacity };
-        if !*moe && *size + 1.5 <= capacity {
-            best = Some(id);
-        }
-    }
-
-    entries
+    let mut models: Vec<ModelSuggestion> = entries
         .into_iter()
+        .filter(|(_, _, _, _, size_gb, _, _, _, _)| *size_gb + 2.5 <= budget)
         .map(
             |(id, name, params, quant, size_gb, url, note, moe, active)| ModelSuggestion {
                 id: id.to_string(),
@@ -1373,14 +1615,23 @@ fn fallback_catalog(hardware: &HardwareInfo) -> Vec<ModelSuggestion> {
                 size_gb,
                 url: url.to_string(),
                 note: note.to_string(),
-                fits: size_gb + 1.5 <= if moe { moe_capacity } else { dense_capacity },
-                recommended: best == Some(id),
+                fits: true,
+                recommended: false,
                 moe,
                 active: active.to_string(),
                 tool_support: true,
             },
         )
-        .collect()
+        .collect();
+    models.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
+    if let Some(best_dense) = models.iter().find(|model| !model.moe).map(|model| model.id.clone()) {
+        for model in models.iter_mut() {
+            model.recommended = model.id == best_dense;
+        }
+    } else if let Some(first) = models.first_mut() {
+        first.recommended = true;
+    }
+    models
 }
 
 #[tauri::command]
@@ -1406,6 +1657,7 @@ pub async fn model_download(
     let path = directory.join(&safe);
     let partial = directory.join(format!("{safe}.part"));
     download(&app, "model", &safe, &url, &partial).await?;
+    let _ = std::fs::remove_file(&path);
     std::fs::rename(&partial, &path).map_err(|error| error.to_string())?;
     let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     Ok(LocalModel {

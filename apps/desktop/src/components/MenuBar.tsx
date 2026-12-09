@@ -49,6 +49,7 @@ function buildMenus(theme: Theme, isDev: boolean): MenuDefinition[] {
       entries: [
         { id: 'new_campaign', labelKey: 'menu.newCampaign', accelerator: 'Ctrl+N' },
         { id: 'import_book', labelKey: 'menu.importBook', accelerator: 'Ctrl+O' },
+        { id: 'copy_setup', labelKey: 'menu.copySetup' },
         { id: 'file.sep', separator: true },
         { id: 'quit', labelKey: 'menu.quit', accelerator: 'Ctrl+Q' },
       ],

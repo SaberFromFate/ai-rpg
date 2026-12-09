@@ -186,6 +186,23 @@
   color: var(--text-faint);
 }
 
+.game__sectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.game__sectionHead .game__chaptersTitle {
+  margin-bottom: 10px;
+}
+
+.game__sectionHead .btn {
+  margin-top: 8px;
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
 .chapters {
   list-style: none;
   padding: 0;
@@ -343,6 +360,40 @@
   font-size: 12.5px;
   font-style: italic;
   color: var(--text-faint);
+}
+
+.turn__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 0 12px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  color: var(--text-dim);
+  background: var(--surface-2, transparent);
+}
+
+.turn__statusDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: status-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .composer {
@@ -1123,12 +1174,14 @@
   }
 
   .engine-item,
-  .model-item {
+  .model-item,
+  .local-model {
     flex-direction: column;
     align-items: stretch;
   }
 
-  .engine-item__actions {
+  .engine-item__actions,
+  .local-model__actions {
     justify-content: flex-end;
   }
 
@@ -1592,6 +1645,57 @@
   gap: 8px;
   flex-wrap: wrap;
   flex: none;
+}
+
+.local-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+}
+
+.local-model {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+}
+
+.local-model.is-selected {
+  border-color: var(--accent-dim);
+  background: var(--panel-2, var(--panel));
+}
+
+.local-model__main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.local-model__main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.local-model__main span {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+
+.local-model__actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+  flex-wrap: wrap;
 }
 
 .model-list {

@@ -171,13 +171,13 @@ export async function startModelDownload(
  * so the panel can cancel whatever engine transfer is currently listed. The
  * promise is cached so a remounted panel can attach to the same install.
  */
-export function startEngineInstall(engine: 'llama' | 'ik'): Promise<EngineInfo | null> {
+export function startEngineInstall(): Promise<EngineInfo | null> {
   ensureDownloads()
-  const existing = engineJobs.get(engine)
+  const existing = engineJobs.get('llama')
   if (existing) return existing
   const job = (async () => {
     try {
-      return await engineInstall(engine)
+      return await engineInstall()
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason)
       const active = downloadSnapshot().entries.find(
@@ -187,16 +187,16 @@ export function startEngineInstall(engine: 'llama' | 'ik'): Promise<EngineInfo |
       return null
     }
   })()
-  engineJobs.set(engine, job)
+  engineJobs.set('llama', job)
   void job.finally(() => {
-    if (engineJobs.get(engine) === job) engineJobs.delete(engine)
+    if (engineJobs.get('llama') === job) engineJobs.delete('llama')
     finishedAt = Date.now()
   })
   return job
 }
 
-export function engineInstallJob(engine: 'llama' | 'ik'): Promise<EngineInfo | null> | undefined {
-  return engineJobs.get(engine)
+export function engineInstallJob(): Promise<EngineInfo | null> | undefined {
+  return engineJobs.get('llama')
 }
 
 export function formatSpeed(bytesPerSecond: number): string {

@@ -7,6 +7,7 @@ import {
   engineStart,
   engineStatus,
   engineStop,
+  engineUpdateInfo,
   formatGb,
   hardwareInfo,
   loadLaunchOptions,
@@ -16,6 +17,7 @@ import {
   saveLaunchOptions,
   type EngineInfo,
   type EngineLaunchOptions,
+  type EngineUpdateInfo,
   type HardwareInfo,
   type LocalModel,
   type ModelSuggestion,
@@ -49,7 +51,7 @@ interface EnginePanelProps {
 }
 
 type Busy = string | null
-type EngineKey = 'llama' | 'ik'
+type EngineKey = 'llama'
 
 interface Baseline {
   at: number
@@ -71,17 +73,16 @@ let catalogCache: ModelSuggestion[] | null = null
 let catalogRequest: Promise<ModelSuggestion[]> | null = null
 
 async function readBaseline(): Promise<Baseline> {
-  const [hardware, llama, ik, models, running] = await Promise.all([
+  const [hardware, llama, models, running] = await Promise.all([
     hardwareInfo(),
-    engineInfo('llama'),
-    engineInfo('ik'),
+    engineInfo(),
     modelList(),
     engineStatus(),
   ])
   return {
     at: Date.now(),
     hardware,
-    engines: { llama, ik },
+    engines: { llama },
     catalog: catalogCache ?? [],
     models,
     running,
@@ -178,7 +179,7 @@ export function EnginePanel({ t }: EnginePanelProps) {
   const cached = baselineCache
   const [hardware, setHardware] = useState<HardwareInfo | null>(cached?.hardware ?? null)
   const [engines, setEngines] = useState<Record<EngineKey, EngineInfo | null>>(
-    cached?.engines ?? { llama: null, ik: null },
+    cached?.engines ?? { llama: null },
   )
   const [catalog, setCatalog] = useState<ModelSuggestion[]>(cached?.catalog ?? catalogCache ?? [])
   const [models, setModels] = useState<LocalModel[]>(cached?.models ?? [])
@@ -186,14 +187,12 @@ export function EnginePanel({ t }: EnginePanelProps) {
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [port, setPort] = useState(8080)
-  const [contextSize, setContextSize] = useState(8192)
+  const [contextSize, setContextSize] = useState(16384)
   const [running, setRunning] = useState<Record<string, string> | null>(cached?.running ?? null)
   const [selectedModel, setSelectedModel] = useState<string | null>(
     cached?.models[0]?.path ?? null,
   )
-  const [selectedEngine, setSelectedEngine] = useState<EngineKey>(() =>
-    cached?.engines.llama?.installed ? 'llama' : 'ik',
-  )
+  const [updateInfo, setUpdateInfo] = useState<EngineUpdateInfo | null>(null)
   const [catalogLoaded, setCatalogLoaded] = useState(
     Boolean((cached?.catalog.length ?? 0) || (catalogCache?.length ?? 0)),
   )
@@ -221,13 +220,6 @@ export function EnginePanel({ t }: EnginePanelProps) {
         setModels(value.models)
         setRunning(value.running)
         setSelectedModel((current) => current ?? value.models[0]?.path ?? null)
-        setSelectedEngine((current) =>
-          value.engines.llama?.installed
-            ? 'llama'
-            : value.engines.ik?.installed
-              ? 'ik'
-              : current,
-        )
       })
       .catch((reason: unknown) => {
         if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason))
@@ -251,14 +243,12 @@ export function EnginePanel({ t }: EnginePanelProps) {
 
   // Reattach to an install that outlived the previous panel instance.
   useEffect(() => {
-    for (const engine of ['llama', 'ik'] as const) {
-      const job = engineInstallJob(engine)
-      if (!job) continue
-      setBusy(`install-${engine}`)
+    const job = engineInstallJob()
+    if (job) {
+      setBusy('install-llama')
       void job.then((info) => {
         if (info) {
-          mergeEngines(engine, info)
-          setSelectedEngine(engine)
+          mergeEngines('llama', info)
           setStatus(t('engine.installed'))
         }
         setBusy(null)
@@ -300,8 +290,8 @@ export function EnginePanel({ t }: EnginePanelProps) {
         clearDownload(entry.key)
       } else {
         clearDownload(entry.key)
-        // The archive is done; extraction and, for ik_llama.cpp, a source build
-        // still follow. Drop the cache so the next visit re-reads the disk.
+        // The archive is done; extraction still follows. Drop the cache so the
+        // next visit re-reads the disk.
         baselineCache = null
       }
     }
@@ -312,12 +302,33 @@ export function EnginePanel({ t }: EnginePanelProps) {
     setError(null)
     setStatus(null)
     try {
-      const info = await startEngineInstall(engine)
+      const info = await startEngineInstall()
       if (info) {
         mergeEngines(engine, info)
-        setSelectedEngine(engine)
+        setUpdateInfo(null)
         setStatus(t('engine.installed'))
       }
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const checkVersion = async () => {
+    setBusy('version')
+    setError(null)
+    setStatus(null)
+    try {
+      const info = await engineUpdateInfo()
+      setUpdateInfo(info)
+      setStatus(
+        info.latest === null
+          ? t('engine.latestUnavailable')
+          : info.updateAvailable
+            ? t('engine.updateAvailable')
+            : t('engine.upToDate'),
+      )
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
       setBusy(null)
     }
@@ -329,7 +340,7 @@ export function EnginePanel({ t }: EnginePanelProps) {
     setError(null)
     setStatus(null)
     try {
-      await engineDelete(engine)
+      await engineDelete()
       mergeEngines(engine, { engine, installed: false, path: null, running: false, port: null })
       if (running?.engine === engine) {
         setRunning(null)
@@ -479,14 +490,12 @@ export function EnginePanel({ t }: EnginePanelProps) {
     setStatus(t('engine.providerAdded', { url }))
   }
 
-  function engineLabel(engine: EngineKey): string {
-    return engine === 'llama' ? 'llama.cpp' : 'ik_llama.cpp'
+  function engineLabel(_engine: EngineKey): string {
+    return 'llama.cpp'
   }
 
-  const installedEngines = (['llama', 'ik'] as const).filter((engine) => engines[engine]?.installed)
-  const activeEngine = installedEngines.includes(selectedEngine)
-    ? selectedEngine
-    : (installedEngines[0] ?? 'llama')
+  const installedEngines = (['llama'] as const).filter((engine) => engines[engine]?.installed)
+  const activeEngine = 'llama'
 
   const engineDownloads = useMemo(
     () => entries.filter((entry) => entry.kind === 'engine' && entry.status === 'active'),
@@ -541,9 +550,10 @@ export function EnginePanel({ t }: EnginePanelProps) {
 
       <Panel title={t('engine.runtime')}>
         <div className="engine-list">
-          {(['llama', 'ik'] as const).map((engine) => {
+          {(['llama'] as const).map((engine) => {
             const info = engines[engine]
             const label = engineLabel(engine)
+            const busyInstall = busy === `install-${engine}` || engineDownloads.length > 0
             return (
               <div key={engine} className="engine-item">
                 <div className="engine-item__main">
@@ -552,20 +562,38 @@ export function EnginePanel({ t }: EnginePanelProps) {
                     {info?.installed ? t('engine.ready') : t('engine.notInstalled')}
                     {running?.engine === engine ? ` · ${t('engine.serverRunning')}` : ''}
                   </span>
-                  {engine === 'ik' ? (
-                    <small className="hint">{t('engine.ikHint')}</small>
+                  {updateInfo ? (
+                    <small className="hint">
+                      {updateInfo.current
+                        ? t('engine.currentVersion', { version: updateInfo.current })
+                        : t('engine.versionUnknown')}
+                      {updateInfo.latest
+                        ? ` · ${t('engine.latestVersion', { version: updateInfo.latest })}`
+                        : ''}
+                    </small>
                   ) : null}
                 </div>
                 <div className="engine-item__actions">
+                  {info?.installed ? (
+                    <Button
+                      variant="ghost"
+                      onClick={() => void checkVersion()}
+                      disabled={busy !== null}
+                    >
+                      {busy === 'version' ? t('engine.checkingVersion') : t('engine.checkVersion')}
+                    </Button>
+                  ) : null}
                   <Button
                     variant={info?.installed ? 'ghost' : 'primary'}
                     onClick={() => void install(engine)}
                     disabled={installingAnything}
                   >
-                    {busy === `install-${engine}` || engineDownloads.length > 0
+                    {busyInstall
                       ? t('engine.installing')
                       : info?.installed
-                        ? t('engine.reinstall')
+                        ? updateInfo?.updateAvailable
+                          ? t('engine.update')
+                          : t('engine.reinstall')
                         : t('engine.install')}
                   </Button>
                   {info?.installed ? (
@@ -590,6 +618,43 @@ export function EnginePanel({ t }: EnginePanelProps) {
             onCancel={() => void cancelDownload('engine', entry.name)}
           />
         ))}
+      </Panel>
+
+      <Panel title={t('engine.downloadedModels')}>
+        <p className="hint hint--top">{t('engine.downloadedModelsHint')}</p>
+        {models.length === 0 ? (
+          <p className="hint">{t('engine.noModels')}</p>
+        ) : (
+          <ul className="local-model-list">
+            {models.map((model) => {
+              const selected = model.path === selectedModel
+              return (
+                <li key={model.path} className={['local-model', selected ? 'is-selected' : ''].filter(Boolean).join(' ')}>
+                  <div className="local-model__main">
+                    <strong>{model.file}</strong>
+                    <span>{formatGb(model.sizeGb)}</span>
+                  </div>
+                  <div className="local-model__actions">
+                    <Button
+                      variant={selected ? 'ghost' : 'primary'}
+                      onClick={() => setSelectedModel(model.path)}
+                      disabled={selected || busy !== null}
+                    >
+                      {t('engine.useModel')}
+                    </Button>
+                    <Button
+                      variant="danger"
+                      onClick={() => void removeModel(model)}
+                      disabled={busy !== null}
+                    >
+                      {t('common.delete')}
+                    </Button>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </Panel>
 
       <Panel
@@ -744,23 +809,6 @@ export function EnginePanel({ t }: EnginePanelProps) {
                   value={contextSize}
                   onChange={(event) => setContextSize(Number(event.target.value))}
                 />
-              </div>
-              <div className="field">
-                <label className="field__label" htmlFor="engine-runtime">
-                  {t('engine.selectRuntime')}
-                </label>
-                <select
-                  id="engine-runtime"
-                  className="input"
-                  value={activeEngine}
-                  onChange={(event) => setSelectedEngine(event.target.value as EngineKey)}
-                >
-                  {installedEngines.map((engine) => (
-                    <option key={engine} value={engine}>
-                      {engineLabel(engine)}
-                    </option>
-                  ))}
-                </select>
               </div>
             </div>
 

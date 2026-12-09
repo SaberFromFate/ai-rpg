@@ -17,11 +17,17 @@ export interface HardwareInfo {
 }
 
 export interface EngineInfo {
-  engine: 'llama' | 'ik'
+  engine: 'llama'
   installed: boolean
   path: string | null
   running: boolean
   port: number | null
+}
+
+export interface EngineUpdateInfo {
+  current: string | null
+  latest: string | null
+  updateAvailable: boolean
 }
 
 export interface ModelSuggestion {
@@ -65,16 +71,20 @@ export async function hardwareInfo(): Promise<HardwareInfo> {
   return invoke<HardwareInfo>('hardware_info')
 }
 
-export async function engineInfo(engine: 'llama' | 'ik'): Promise<EngineInfo> {
-  return invoke<EngineInfo>('engine_info', { engine })
+export async function engineInfo(): Promise<EngineInfo> {
+  return invoke<EngineInfo>('engine_info', { engine: 'llama' })
 }
 
-export async function engineInstall(engine: 'llama' | 'ik'): Promise<EngineInfo> {
-  return invoke<EngineInfo>('engine_install', { engine })
+export async function engineInstall(): Promise<EngineInfo> {
+  return invoke<EngineInfo>('engine_install', { engine: 'llama' })
 }
 
-export async function engineDelete(engine: 'llama' | 'ik'): Promise<void> {
-  await invoke('engine_delete', { engine })
+export async function engineDelete(): Promise<void> {
+  await invoke('engine_delete', { engine: 'llama' })
+}
+
+export async function engineUpdateInfo(): Promise<EngineUpdateInfo> {
+  return invoke<EngineUpdateInfo>('engine_update_info')
 }
 
 export async function modelCatalog(): Promise<ModelSuggestion[]> {
@@ -94,7 +104,7 @@ export async function modelDelete(file: string): Promise<void> {
 }
 
 export interface EngineStartOptions {
-  engine: 'llama' | 'ik'
+  engine: 'llama'
   modelPath: string
   port: number
   context: number

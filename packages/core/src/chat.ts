@@ -32,6 +32,9 @@ export interface ChatClient {
   chat(request: ChatRequest): Promise<ChatResponse>
 }
 
+/** What the engine is doing right now, for the live status line. */
+export type TurnStatus = 'thinking' | 'writing' | 'tools' | 'choices' | 'audit'
+
 export interface ToolContext {
   state: GameState
   rng: () => number
@@ -61,6 +64,8 @@ export interface TurnOptions {
   onTool?: (invocation: ToolInvocation) => void
   /** Called before each model round; the UI drops the previous draft's stream. */
   onRound?: (round: number) => void
+  /** Live phase label for the generating turn. */
+  onStatus?: (status: TurnStatus) => void
   tools?: ToolDefinition[]
   maxRounds?: number
   maxToolCalls?: number

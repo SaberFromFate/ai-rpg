@@ -10,6 +10,7 @@ import {
   type GameState,
   type ToolInvocation,
   type ToolModules,
+  type TurnStatus,
 } from '@airpg/core'
 import { chat, cancelChat, loadSecret, onChatDelta } from './tauri'
 import { loadProviders, type ProviderSettings } from './providers'
@@ -119,6 +120,8 @@ export interface SceneRequest {
   onTool?: (invocation: ToolInvocation) => void
   /** A new tool round started: the streamed draft is no longer the current scene. */
   onRound?: (round: number) => void
+  /** Live phase of the generation, shown above the streamed prose. */
+  onStatus?: (status: TurnStatus) => void
   /** Called when a failed tool attempt has to be retried as plain narration. */
   onStreamReset?: () => void
 }
@@ -139,6 +142,51 @@ export interface SceneResult {
 const FALLBACK: Record<'ru' | 'en', string[]> = {
   ru: ['Осмотреться внимательнее', 'Идти дальше', 'Подождать и прислушаться'],
   en: ['Look around more carefully', 'Keep going', 'Wait and listen'],
+}
+
+/**
+ * Weak models ignore `choices.offer` and simply write "1. … 2. … 3. …" into
+ * the prose. Keep the turn playable by lifting that last numbered list, instead
+ * of replacing the model's ideas with the generic fallback.
+ */
+function choicesFromProse(text: string): Choice[] {
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const tail = lines.slice(-12).join(' ')
+  if (!tail) return []
+
+  const marks: Array<{ number: number; start: number; end: number; markerStart: number }> = []
+  const marker = /(?:^|\s)([1-9])[.)]\s+/g
+  let match: RegExpExecArray | null
+  while ((match = marker.exec(tail))) {
+    marks.push({
+      number: Number(match[1]),
+      start: match.index + match[0].length,
+      end: marker.lastIndex,
+      markerStart: match.index,
+    })
+  }
+
+  for (let index = 0; index < marks.length; index += 1) {
+    if (marks[index].number !== 1) continue
+    const picked: string[] = []
+    let cursor = index
+    for (let expected = 1; expected <= 5 && cursor < marks.length; expected += 1) {
+      if (marks[cursor].number !== expected) break
+      const stop = cursor + 1 < marks.length ? marks[cursor + 1].markerStart : tail.length
+      const option = tail
+        .slice(marks[cursor].start, stop)
+        .replace(/\s+(?:Что ты делаешь|Что делать|Выбор действия|Варианты действий)\s*:?.*$/i, '')
+        .trim()
+        .replace(/[.;]+$/, '')
+      if (option.length >= 3 && option.length <= 200) picked.push(option)
+      cursor += 1
+    }
+    if (picked.length >= 2) return picked.map((option) => ({ text: option }))
+  }
+  return []
 }
 
 /** Turns the persisted history into chat messages, capped to bound the context. */
@@ -176,12 +224,19 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
         maxTokens: request.provider.maxTokens,
         onTool: request.onTool,
         onRound: request.onRound,
+        onStatus: request.onStatus,
       })
 
       if (result.narration.trim()) {
+        const proseChoices = choicesFromProse(result.narration)
         return {
           narration: result.narration,
-          choices: result.choices.length > 0 ? result.choices : narrationFallbackChoices(request.locale),
+          choices:
+            result.choices.length > 0
+              ? result.choices
+              : proseChoices.length > 0
+                ? proseChoices
+                : narrationFallbackChoices(request.locale),
           raw: result.narration,
           protocol: result.choices.length > 0 ? 'tools' : 'fallback',
           state: result.state,
@@ -199,6 +254,7 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
     request.onStreamReset?.()
   }
 
+  request.onStatus?.('writing')
   const narration = await runNarration({
     client,
     state,
@@ -210,9 +266,15 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
     temperature: request.provider.temperature,
     maxTokens: request.provider.maxTokens,
   })
+  const proseChoices = choicesFromProse(narration.narration)
   return {
     narration: narration.narration,
-    choices: narration.choices.length > 0 ? narration.choices : narrationFallbackChoices(request.locale),
+    choices:
+      narration.choices.length > 0
+        ? narration.choices
+        : proseChoices.length > 0
+          ? proseChoices
+          : narrationFallbackChoices(request.locale),
     raw: narration.raw,
     protocol: 'narration',
     state: { ...state, turn: state.turn + 1 },

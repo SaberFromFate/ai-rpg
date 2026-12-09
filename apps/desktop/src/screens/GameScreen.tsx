@@ -10,6 +10,7 @@ import {
   type QuestState,
   type ToolInvocation,
   type ToolModules,
+  type TurnStatus,
 } from '@airpg/core'
 import {
   appendTurn,
@@ -68,6 +69,14 @@ const TOOL_LABELS: Record<string, MessageKey> = {
   'npc.update': 'tool.npc',
   'quest.log': 'tool.quest',
   'choices.offer': 'tool.choices',
+}
+
+const STATUS_LABELS: Record<TurnStatus, MessageKey> = {
+  thinking: 'game.status.thinking',
+  writing: 'game.status.writing',
+  tools: 'game.status.tools',
+  choices: 'game.status.choices',
+  audit: 'game.status.audit',
 }
 
 function parseArgs(invocation: ToolInvocation): Record<string, unknown> {
@@ -206,6 +215,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const [providers, setProviders] = useState<ProviderSettings[]>([])
   const [providerId, setProviderId] = useState<string>(() => window.localStorage.getItem(PROVIDER_KEY) ?? '')
   const [pending, setPending] = useState<Pending | null>(null)
+  const [stage, setStage] = useState<TurnStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [scene, setScene] = useState<BookScene | null>(null)
@@ -216,6 +226,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   )
   const [cancelling, setCancelling] = useState(false)
   const [openingBusy, setOpeningBusy] = useState(false)
+  const [copyHint, setCopyHint] = useState<string | null>(null)
   const runToken = useRef(0)
   const runPromise = useRef<Promise<void> | null>(null)
   const feedRef = useRef<HTMLDivElement>(null)
@@ -345,6 +356,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       const token = ++runToken.current
       setError(null)
       setDraft('')
+      setStage('thinking')
       setPending({ action, text: '', tools: [] })
 
       const task = (async () => {
@@ -434,17 +446,27 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             locale,
             modules,
             onDelta: (text) => {
-              if (alive()) setPending((current) => (current ? { ...current, text: current.text + text } : current))
+              if (alive()) {
+                setStage('writing')
+                setPending((current) => (current ? { ...current, text: current.text + text } : current))
+              }
             },
             onTool: (invocation) => {
               if (alive()) {
+                setStage('tools')
                 setPending((current) =>
                   current ? { ...current, tools: [...current.tools, invocation] } : current,
                 )
               }
             },
+            onStatus: (status) => {
+              if (alive()) setStage(status)
+            },
             onRound: () => {
-              if (alive()) setPending((current) => (current ? { ...current, text: '' } : current))
+              if (alive()) {
+                setStage('thinking')
+                setPending((current) => (current ? { ...current, text: '' } : current))
+              }
             },
             onStreamReset: () => {
               if (alive()) setPending((current) => (current ? { ...current, text: '' } : current))
@@ -486,7 +508,10 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         await task
       } finally {
         if (runPromise.current === task) runPromise.current = null
-        if (token === runToken.current) setPending(null)
+        if (token === runToken.current) {
+          setPending(null)
+          setStage(null)
+        }
       }
     },
     [campaignId, detail, locale, modules, pending, persist, provider, state, t, turns],
@@ -513,6 +538,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       setChoices(value.choices)
       setTurns(value.turns)
       setPending(null)
+      setStage(null)
       setDraft(action)
       setError(null)
     } catch (reason) {
@@ -548,6 +574,66 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       setOpeningBusy(false)
     }
   }, [campaignId, detail, locale, openingBusy, profile, provider])
+
+  /** Copies the campaign setup exactly as it was created: no turns. */
+  const copySetup = useCallback(async () => {
+    if (!detail) return
+    const campaign = detail.campaign
+    const mode =
+      campaign.mode === 'book'
+        ? `${t('library.mode.book')} — ${
+            campaign.bookMode === 'universe'
+              ? t('campaign.bookMode.universe')
+              : t('campaign.bookMode.plot')
+          }`
+        : t('library.mode.original')
+    const cast = campaign.cast
+      .map(
+        (member) =>
+          `- ${member.name}${member.role ? ` — ${member.role}` : ''}${member.player ? ` (${t('game.copyPlayer')})` : ''}` +
+          `${member.replaces ? ` [${t('game.copyReplaces')}: ${member.replaces}]` : ''}` +
+          `${member.description ? `\n  ${member.description}` : ''}`,
+      )
+      .join('\n')
+    const body = [
+      `# ${campaign.title}`,
+      `${t('game.copyMode')}: ${mode}`,
+      campaign.bookTitle ? `${t('game.copyBook')}: ${campaign.bookTitle}` : '',
+      campaign.mode === 'book'
+        ? `${t('game.copyAdherence')}: ${Math.round((campaign.bookAdherence ?? 0) * 100)}%`
+        : '',
+      campaign.premise ? `\n## ${t('game.copyPremise')}\n${campaign.premise}` : '',
+      cast ? `\n## ${t('game.copyCast')}\n${cast}` : '',
+      campaign.opening ? `\n## ${t('game.copyOpening')}\n${campaign.opening}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+
+    try {
+      await navigator.clipboard.writeText(body)
+      setCopyHint(t('game.copySetupDone'))
+    } catch (reason) {
+      try {
+        const area = document.createElement('textarea')
+        area.value = body
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        document.execCommand('copy')
+        area.remove()
+        setCopyHint(t('game.copySetupDone'))
+      } catch {
+        setError(reason instanceof Error ? reason.message : String(reason))
+      }
+    }
+  }, [detail, t])
+
+  useEffect(() => {
+    const handler = () => void copySetup()
+    window.addEventListener('airpg:copy-setup', handler)
+    return () => window.removeEventListener('airpg:copy-setup', handler)
+  }, [copySetup])
 
   const changeChapter = useCallback(
     async (delta: number) => {
@@ -648,7 +734,13 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           </div>
         ) : null}
 
-        <h2 className="game__chaptersTitle">{t('game.history')}</h2>
+        <div className="game__sectionHead">
+          <h2 className="game__chaptersTitle">{t('game.history')}</h2>
+          <Button variant="ghost" onClick={() => void copySetup()}>
+            {t('game.copySetup')}
+          </Button>
+        </div>
+        {copyHint ? <p className="hint">{copyHint}</p> : null}
         {turns.length === 0 ? (
           <p className="hint">{t('game.noHistory')}</p>
         ) : (
@@ -757,6 +849,10 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                   {pending.action}
                 </p>
                 <ToolChips tools={pending.tools} t={t} />
+                <p className="turn__status" aria-live="polite">
+                  <span className="turn__statusDot" aria-hidden="true" />
+                  {stage ? t(STATUS_LABELS[stage]) : t('game.thinking')}
+                </p>
                 {pending.text ? (
                   pending.text
                     .split(/\n{2,}/)
@@ -766,9 +862,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                         {paragraph}
                       </p>
                     ))
-                ) : (
-                  <p className="turn__system">{t('game.thinking')}</p>
-                )}
+                ) : null}
                 <div className="game__cancelRow">
                   <Button variant="ghost" onClick={() => void cancel()} disabled={cancelling}>
                     {cancelling ? t('game.cancelling') : t('game.cancelTurn')}

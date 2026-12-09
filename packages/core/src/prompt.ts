@@ -61,6 +61,37 @@ export function stateSummary(state: GameState): string {
     .join('\n')
 }
 
+function toolSignature(tool: ToolDefinition): string {
+  const parameters = tool.parameters as {
+    properties?: Record<string, { type?: string; items?: { type?: string } }>
+    required?: string[]
+  }
+  const required = new Set(parameters.required ?? [])
+  const fields = Object.entries(parameters.properties ?? {})
+    .map(([name, spec]) => {
+      const type =
+        spec.type === 'array' && spec.items?.type
+          ? `array<${spec.items.type}>`
+          : (spec.type ?? 'value')
+      return `${name}${required.has(name) ? '' : '?'}:${type}`
+    })
+    .join(', ')
+  return `${tool.name}(${fields})`
+}
+
+/** Some GGUF chat templates ignore the native `tools` field. A compact text
+ * registry lets those models call tools by writing a `<tool_call>` block. */
+function toolProtocol(tools: ToolDefinition[]): string {
+  return [
+    'ФОРМАТ ВЫЗОВА ИНСТРУМЕНТА:',
+    'Если движок не поддерживает нативные вызовы, вызови инструмент отдельным блоком:',
+    '<tool_call>{"name":"dice.roll","arguments":{"stat":"Ловкость","dc":12}}</tool_call>',
+    'Не встраивай этот блок в середину фразы и не пересказывай его в прозе.',
+    'Инструменты:',
+    ...tools.map((tool) => `- ${toolSignature(tool)}`),
+  ].join('\n')
+}
+
 export function buildSystemPrompt(
   state: GameState,
   tools: ToolDefinition[],
@@ -89,6 +120,7 @@ export function buildSystemPrompt(
     '- Каждый ход ОБЯЗАН закончиться вызовом choices.offer с 3–4 конкретными вариантами действий. Ход без choices.offer считается ошибкой.',
     '- Важные имена, обещания и открытия сохраняй через facts.remember.',
     `Доступные инструменты: ${toolNames}.`,
+    toolProtocol(tools),
     'Порядок работы: риск? → dice.roll (СЛ 10 легко, 15 трудно, 20 почти невозможно) → другие изменения → проза → choices.offer.',
     'Пиши прозу один раз — в последнем сообщении вместе с choices.offer. В сообщениях с бросками и изменениями прозы быть не должно.',
     'Не выводи вызовы инструментов, JSON и служебные пометки в тексте сцены — интерфейс покажет их отдельно.',
@@ -107,10 +139,10 @@ export function buildSystemPrompt(
     '',
     'ПРИМЕР ХОДА:',
     'Игрок: «Перепрыгиваю расщелину».',
-    'Ты: dice.roll({"stat":"Ловкость","dc":12,"reason":"перепрыгнуть расщелину"}) → инструмент вернул total 4, success false.',
-    'Ты: character.update({"hpDelta":-4}) — если падение ранит персонажа.',
+    'Ты: <tool_call>{"name":"dice.roll","arguments":{"stat":"Ловкость","dc":12,"reason":"перепрыгнуть расщелину"}}</tool_call> → инструмент вернул total 4, success false.',
+    'Ты: <tool_call>{"name":"character.update","arguments":{"hpDelta":-4}}</tool_call> — если падение ранит персонажа.',
     'Ты (проза): «Ноги скользят по камню, ты срываешься вниз и всем весом впечатываешься в выступ. Рёбра отзываются болью».',
-    'Ты: choices.offer({"options":[...4 варианта]}) — конец хода.',
+    'Ты: <tool_call>{"name":"choices.offer","arguments":{"options":[{"text":"..."},{"text":"..."},{"text":"..."}]}}</tool_call> — конец хода.',
     '',
     'СОСТОЯНИЕ ИГРЫ:',
     stateSummary(state),

@@ -112,6 +112,7 @@ pub fn run() {
             engine::hardware_info,
             engine::engine_install,
             engine::engine_info,
+            engine::engine_update_info,
             engine::engine_delete,
             engine::engine_start,
             engine::engine_stop,

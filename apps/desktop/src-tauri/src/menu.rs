@@ -10,6 +10,7 @@ struct Labels {
     help: &'static str,
     new_campaign: &'static str,
     import_book: &'static str,
+    copy_setup: &'static str,
     quit: &'static str,
     save: &'static str,
     rewind: &'static str,
@@ -33,6 +34,7 @@ fn labels(lang: &str) -> Labels {
             help: "Help",
             new_campaign: "New campaign",
             import_book: "Import book",
+            copy_setup: "Copy setup",
             quit: "Quit",
             save: "Save game",
             rewind: "Rewind turn",
@@ -53,6 +55,7 @@ fn labels(lang: &str) -> Labels {
             help: "Справка",
             new_campaign: "Новая кампания",
             import_book: "Импорт книги",
+            copy_setup: "Скопировать настройки",
             quit: "Выход",
             save: "Сделать сейв",
             rewind: "Откатить ход",
@@ -82,6 +85,7 @@ pub fn build(app: &AppHandle<Wry>, lang: &str) -> tauri::Result<Menu<Wry>> {
                 .accelerator("CmdOrCtrl+O")
                 .build(app)?,
         )
+        .item(&MenuItemBuilder::with_id("copy_setup", l.copy_setup).build(app)?)
         .separator()
         .item(&PredefinedMenuItem::quit(app, Some(l.quit))?)
         .build()?;

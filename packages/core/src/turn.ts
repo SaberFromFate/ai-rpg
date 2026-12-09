@@ -108,6 +108,9 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   let endedBy: TurnResult['endedBy'] = 'max-rounds'
 
   const applyResponse = (round: number, response: ChatResponse): 'choices' | 'tool-limit' | null => {
+    if (response.text.trim()) {
+      options.onStatus?.('writing')
+    }
     if (response.text) {
       const clean = sanitizeNarration(response.text)
       if (clean) narration = mergeNarration(narration, clean)
@@ -120,6 +123,8 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
     }
     messages.push(assistant)
     newMessages.push(assistant)
+
+    if (response.toolCalls.length > 0) options.onStatus?.('tools')
 
     let hitLimit = false
     for (const call of response.toolCalls) {
@@ -143,6 +148,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   for (let round = 1; round <= maxRounds; round += 1) {
     rounds = round
     options.onRound?.(round)
+    options.onStatus?.('thinking')
 
     const response = await options.client.chat({
       messages,
@@ -167,6 +173,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   if (context.choices.length === 0 && endedBy !== 'tool-limit' && options.nudge !== false) {
     const offerTools = tools.filter((tool) => tool.name === 'choices.offer')
     if (offerTools.length > 0) {
+      options.onStatus?.('choices')
       const nudge: ChatMessage = { role: 'user', content: NUDGE_MESSAGE }
       messages.push(nudge)
       newMessages.push(nudge)
@@ -198,6 +205,7 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   const warningsSeed: string[] = []
 
   if (options.reconcile !== false && narrationText) {
+    options.onStatus?.('audit')
     try {
       const applied = new Set(invocations.map((invocation) => `${invocation.name}|${invocation.arguments}`))
       const usedTools = new Set(invocations.filter((invocation) => invocation.ok).map((invocation) => invocation.name))

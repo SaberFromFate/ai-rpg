@@ -250,6 +250,9 @@ export function App() {
         case 'proceed':
           setToast(t('toast.proceed'))
           break
+        case 'copy_setup':
+          window.dispatchEvent(new CustomEvent('airpg:copy-setup'))
+          break
         case 'theme_dark':
           update({ theme: 'dark' })
           break
