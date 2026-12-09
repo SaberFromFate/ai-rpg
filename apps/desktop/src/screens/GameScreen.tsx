@@ -1023,6 +1023,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
               <div className="character__level">{t('sidebar.level', { level: character.level })}</div>
             </div>
           </div>
+          {character.bio ? <p className="character__bio">{character.bio}</p> : null}
           <StatBar label={t('sidebar.hp')} value={character.hp} max={character.maxHp} tone="danger" />
           <h3 className="subhead">{t('sidebar.stats')}</h3>
           <dl className="attrs">

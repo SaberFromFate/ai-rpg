@@ -133,7 +133,7 @@ fn normalize_tool_call(call: &Value, index: usize) -> Value {
         return call.clone();
     }
     let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
-    let arguments = arguments_text(call.get("arguments"));
+    let arguments = arguments_final(call.get("arguments"));
     let id = call
         .get("id")
         .and_then(Value::as_str)
@@ -148,12 +148,44 @@ fn normalize_tool_call(call: &Value, index: usize) -> Value {
 }
 
 /// OpenAI expects tool arguments as a JSON string, but some local servers and
-/// templates send an object or an already-encoded value.
+/// templates send an object or an already-encoded value. Empty input stays
+/// empty: a streaming server may open a call with `"arguments": ""`, and adding
+/// serialized quotes there would corrupt the accumulated JSON.
 fn arguments_text(value: Option<&Value>) -> String {
     match value {
-        Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
-        Some(Value::Null) | None => "{}".to_string(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Null) | None => String::new(),
         Some(other) => other.to_string(),
+    }
+}
+
+/// Final form of a complete call: an empty argument object is `{}`.
+fn arguments_final(value: Option<&Value>) -> String {
+    let text = arguments_text(value);
+    if text.trim().is_empty() {
+        "{}".to_string()
+    } else {
+        text
+    }
+}
+
+/// One streaming `function.arguments` fragment (see `arguments_text`).
+fn arguments_delta(value: Option<&Value>) -> String {
+    arguments_text(value)
+}
+
+/// OpenAI requires `{"type":"function","function":{"name":…}}`; the engine uses
+/// the shorter `{"name":…}` form internally for a forced tool.
+fn normalize_tool_choice(value: Value) -> Value {
+    if value.get("type").is_some() {
+        return value;
+    }
+    match value.get("name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => json!({
+            "type": "function",
+            "function": { "name": name }
+        }),
+        _ => value,
     }
 }
 
@@ -174,7 +206,7 @@ fn tool_call_from_value(value: &Value, index: usize) -> Option<ToolCall> {
     Some(ToolCall {
         id,
         name: name.to_string(),
-        arguments: arguments_text(function.get("arguments")),
+        arguments: arguments_final(function.get("arguments")),
     })
 }
 
@@ -469,7 +501,7 @@ pub async fn provider_chat(
     }
 
     if let Some(choice) = tool_choice {
-        body["tool_choice"] = choice;
+        body["tool_choice"] = normalize_tool_choice(choice);
     }
 
     if config.disable_thinking {
@@ -496,6 +528,7 @@ pub async fn provider_chat(
     let mut text = String::new();
     let mut calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
+    let mut final_message: Option<Value> = None;
 
     while let Some(chunk) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
@@ -537,6 +570,16 @@ pub async fn provider_chat(
                 finish_reason = Some(reason.to_string());
             }
 
+            // Some OpenAI-compatible gateways (GLM via zveno among them) close
+            // the stream with a non-standard `choices[0].message` that repeats
+            // the complete content and tool calls. Keep it as a fallback for
+            // servers that only put the final answer there.
+            if let Some(message) = choice.get("message") {
+                if message.is_object() {
+                    final_message = Some(message.clone());
+                }
+            }
+
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
@@ -570,8 +613,48 @@ pub async fn provider_chat(
                             }
                         }
                         if let Some(arguments) = function.get("arguments") {
-                            slot.arguments.push_str(&arguments_text(Some(arguments)));
+                            slot.arguments.push_str(&arguments_delta(Some(arguments)));
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // A closing `message` is authoritative for servers that stream tool calls
+    // as empty deltas and only fill the arguments at the end.
+    if let Some(message) = final_message {
+        if text.is_empty() {
+            if let Some(content) = message.get("content").and_then(Value::as_str) {
+                if !content.is_empty() {
+                    text.push_str(content);
+                }
+            }
+        }
+        if let Some(items) = message.get("tool_calls").and_then(Value::as_array) {
+            if calls.is_empty() {
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(call) = tool_call_from_value(item, index) {
+                        calls.insert(index, call);
+                    }
+                }
+            } else {
+                for (index, item) in items.iter().enumerate() {
+                    let Some(call) = tool_call_from_value(item, index) else {
+                        continue;
+                    };
+                    let Some(slot) = calls.get_mut(&index) else {
+                        calls.insert(index, call);
+                        continue;
+                    };
+                    if slot.name.is_empty() {
+                        slot.name = call.name;
+                    }
+                    if slot.id.is_empty() {
+                        slot.id = call.id;
+                    }
+                    if slot.arguments.trim().is_empty() {
+                        slot.arguments = call.arguments;
                     }
                 }
             }
@@ -737,5 +820,40 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "choices.offer");
         assert!(calls[0].arguments.contains("\"A\""));
+    }
+
+    #[test]
+    fn keeps_empty_argument_chunks_empty() {
+        // GLM opens each streamed call with `"arguments": ""`; prepending a
+        // serialized empty string turns the accumulated JSON into `""{…}`.
+        assert_eq!(arguments_delta(Some(&json!(""))), "");
+        assert_eq!(arguments_delta(Some(&json!("{\"location\":"))), "{\"location\":");
+        assert_eq!(arguments_delta(None), "");
+    }
+
+    #[test]
+    fn empty_chunks_accumulate_into_valid_json() {
+        let mut accumulated = String::new();
+        for chunk in ["", "{\"location\":", "\"Старая часовня\"", "}"] {
+            accumulated.push_str(&arguments_delta(Some(&json!(chunk))));
+        }
+        let parsed: Value = serde_json::from_str(&accumulated).expect("valid JSON");
+        assert_eq!(parsed["location"], "Старая часовня");
+    }
+
+    #[test]
+    fn empty_final_arguments_become_an_object() {
+        let value = json!({ "function": { "name": "inventory.list", "arguments": "" } });
+        let call = tool_call_from_value(&value, 0).expect("call");
+        assert_eq!(call.arguments, "{}");
+        assert_eq!(arguments_final(None), "{}");
+    }
+
+    #[test]
+    fn converts_short_forced_tool_choice_to_openai_shape() {
+        let choice = normalize_tool_choice(json!({ "name": "choices.offer" }));
+        assert_eq!(choice["type"], "function");
+        assert_eq!(choice["function"]["name"], "choices.offer");
+        assert_eq!(normalize_tool_choice(json!("required")), json!("required"));
     }
 }

@@ -309,7 +309,7 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 <dl className="about__rows">
                   <div className="about__row">
                     <dt>{t('settings.about.version')}</dt>
-                    <dd>{platform?.version ?? '0.3.3'}</dd>
+                    <dd>{platform?.version ?? '0.3.4'}</dd>
                   </div>
                   <div className="about__row">
                     <dt>{t('settings.about.platform')}</dt>

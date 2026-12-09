@@ -1026,6 +1026,7 @@ pub async fn engine_info(
     state: State<'_, EngineState>,
     engine: String,
 ) -> Result<EngineInfo, String> {
+    prune_dead(&state);
     let running = state.0.lock().ok().and_then(|guard| {
         guard
             .as_ref()
@@ -2679,10 +2680,10 @@ fn start_server(
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    if !ready {
+    if !ready || matches!(child.try_wait(), Ok(Some(_))) {
         let _ = child.kill();
         return Err(format!(
-            "llama-server не поднялся за 120 секунд. Лог: {}",
+            "llama-server не поднялся за 120 секунд или завершился при загрузке модели. Лог: {}",
             log_path.display()
         ));
     }
@@ -2697,18 +2698,43 @@ fn start_server(
     Ok(format!("http://127.0.0.1:{port}/v1"))
 }
 
-#[tauri::command]
-pub fn engine_stop(state: State<'_, EngineState>) -> Result<(), String> {
-    let mut guard = state.0.lock().map_err(|_| "Движок занят".to_string())?;
+/// Drops a handle whose process has already exited, so the UI does not keep
+/// showing "running" after a failed model load or an external kill.
+pub fn prune_dead(state: &EngineState) {
+    let Ok(mut guard) = state.0.lock() else {
+        return;
+    };
+    let dead = guard
+        .as_mut()
+        .map(|handle| matches!(handle.child.try_wait(), Ok(Some(_))))
+        .unwrap_or(false);
+    if dead {
+        *guard = None;
+    }
+}
+
+/// Kills the managed llama-server, if any. Shared by the command and the app
+/// exit hook: a child process is not reaped automatically when the desktop app
+/// closes, and an orphan would keep the model loaded and the port busy.
+pub fn stop_server(state: &EngineState) {
+    let Ok(mut guard) = state.0.lock() else {
+        return;
+    };
     if let Some(mut running) = guard.take() {
         let _ = running.child.kill();
         let _ = running.child.wait();
     }
+}
+
+#[tauri::command]
+pub fn engine_stop(state: State<'_, EngineState>) -> Result<(), String> {
+    stop_server(&state);
     Ok(())
 }
 
 #[tauri::command]
 pub fn engine_status(state: State<'_, EngineState>) -> Option<BTreeMap<String, String>> {
+    prune_dead(&state);
     let guard = state.0.lock().ok()?;
     let handle = guard.as_ref()?;
     let mut map = BTreeMap::new();

@@ -9,6 +9,8 @@ export type FactKind = 'world' | 'npc' | 'item' | 'event'
 
 export interface CharacterState {
   name: string
+  /** Who the character is in the story: role, background, appearance. */
+  bio?: string
   level: number
   hp: number
   maxHp: number
@@ -220,16 +222,22 @@ export function normalizeState(value: unknown): GameState {
       ? Math.floor(clockRecord.minute)
       : DEFAULT_CLOCK.minute
 
+  const maxHp =
+    typeof character.maxHp === 'number' && character.maxHp > 0
+      ? Math.floor(character.maxHp)
+      : initial.character.maxHp
+  const hp =
+    typeof character.hp === 'number' ? Math.max(0, Math.min(maxHp, Math.floor(character.hp))) : initial.character.hp
+  const bio = text(character.bio).trim()
+
   return {
     turn: typeof record.turn === 'number' && record.turn >= 0 ? Math.floor(record.turn) : 0,
     character: {
       name: text(character.name, initial.character.name) || initial.character.name,
+      ...(bio ? { bio } : {}),
       level: typeof character.level === 'number' && character.level >= 1 ? Math.floor(character.level) : 1,
-      hp: typeof character.hp === 'number' ? Math.max(0, Math.floor(character.hp)) : initial.character.hp,
-      maxHp:
-        typeof character.maxHp === 'number' && character.maxHp > 0
-          ? Math.floor(character.maxHp)
-          : initial.character.maxHp,
+      hp,
+      maxHp,
       stats,
     },
     inventory,

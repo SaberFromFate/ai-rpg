@@ -123,6 +123,178 @@ export async function extractBookProfile(
   }
 }
 
+export interface CharacterRequest {
+  provider: ProviderSettings
+  locale: 'ru' | 'en'
+  mode: 'original' | 'book'
+  bookId: string | null
+  bookMode: BookMode
+  profile: BookProfile | null
+  title: string
+  premise: string
+  /** Existing name to keep (the chosen book hero, or a custom name). */
+  name: string
+  role: string
+  replaces: string
+}
+
+export interface GeneratedCharacter {
+  name: string
+  role: string
+  bio: string
+  level: number
+  hp: number
+  maxHp: number
+  stats: Record<string, number>
+  inventory: string[]
+}
+
+const CHARACTER_SCHEMA = `{
+  "name": "имя персонажа",
+  "role": "кто он в этом мире: профессия, происхождение, место в истории",
+  "bio": "2–4 предложения: внешность, характер, прошлое и мотивация",
+  "level": 1,
+  "hp": 12,
+  "maxHp": 12,
+  "stats": { "Сила": 10, "Ловкость": 12, "Воля": 12, "Харизма": 10 },
+  "inventory": ["предмет", "предмет"]
+}`
+
+/**
+ * Builds a playable character for the campaign. In book mode the model reads
+ * the extracted canon and invents a fitting hero (or fleshes out the chosen
+ * canon hero); in original mode it works from the premise. The result is only a
+ * draft: the player can edit every field before the campaign starts.
+ */
+export async function generateCharacter(request: CharacterRequest): Promise<GeneratedCharacter> {
+  const russian = request.locale === 'ru'
+  const canon: string[] = []
+  if (request.mode === 'book' && request.bookId) {
+    try {
+      const chapter = await bookChapter(request.bookId, 0)
+      if (chapter.body.trim()) {
+        canon.push(`${russian ? 'НАЧАЛО КНИГИ' : 'BOOK OPENING'}:\n${chapter.body.slice(0, 7000)}`)
+      }
+    } catch {
+      /* the profile alone is enough */
+    }
+  }
+  if (request.profile) {
+    const profile = request.profile
+    canon.push(
+      [
+        profile.summary ? `${russian ? 'СЮЖЕТ' : 'PLOT'}: ${profile.summary}` : '',
+        profile.world ? `${russian ? 'МИР' : 'WORLD'}: ${profile.world}` : '',
+        profile.tone ? `${russian ? 'ТОН' : 'TONE'}: ${profile.tone}` : '',
+        profile.rules ? `${russian ? 'ПРАВИЛА' : 'RULES'}: ${profile.rules}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    )
+  }
+
+  const system = russian
+    ? [
+        'Ты помогаешь игроку создать персонажа для литературной ролевой игры.',
+        'Персонаж должен быть живым, конкретным и уместным для мира и тона кампании.',
+        'Не делай его всесильным: слабости и долги интереснее, чем набор достоинств.',
+        'Характеристики — целые числа от 3 до 18, обычное значение 10. Здоровье не выше максимума.',
+        'Верни строго один JSON-объект без markdown и комментариев по схеме:',
+        CHARACTER_SCHEMA,
+        request.mode === 'book'
+          ? 'Опирайся на канон книги: не противоречь ему и не раскрывай будущие события.'
+          : 'Опирайся на завязку кампании; мир можно дополнять, но не ломать его логику.',
+        request.replaces
+          ? `Игрок занимает место героя «${request.replaces}»: сохрани его узнаваемые черты, но оставь пространство для решений игрока.`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : [
+        'You help the player create a character for a literary role-playing game.',
+        'The character must be vivid, specific and fitting for the campaign’s world and tone.',
+        'Do not make them omnipotent: flaws and debts are more interesting than a list of strengths.',
+        'Stats are integers from 3 to 18, with 10 as the human average. HP must not exceed max HP.',
+        'Return exactly one JSON object without markdown or comments, using this schema:',
+        CHARACTER_SCHEMA,
+        request.mode === 'book'
+          ? 'Follow the book’s canon: do not contradict it and do not reveal future events.'
+          : 'Build on the campaign premise; you may expand the world without breaking its logic.',
+        request.replaces
+          ? `The player takes the place of “${request.replaces}”: keep their recognisable traits while leaving room for the player’s decisions.`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+
+  const parts = [
+    `${russian ? 'КАМПАНИЯ' : 'CAMPAIGN'}: ${request.title}`,
+    request.premise ? `${russian ? 'ЗАВЯЗКА' : 'PREMISE'}: ${request.premise}` : '',
+    request.name ? `${russian ? 'ИМЯ' : 'NAME'}: ${request.name}` : '',
+    request.role ? `${russian ? 'РОЛЬ' : 'ROLE'}: ${request.role}` : '',
+    request.replaces ? `${russian ? 'ЗАМЕНЯЕТ' : 'REPLACES'}: ${request.replaces}` : '',
+    ...canon,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+
+  const key = await loadSecret(request.provider.id)
+  const outcome = await chat(
+    requestId(),
+    {
+      baseUrl: request.provider.baseUrl,
+      apiKey: key,
+      model: request.provider.model,
+      temperature: 0.8,
+      maxTokens: Math.min(request.provider.maxTokens || 1200, 1600),
+      disableThinking: request.provider.disableThinking,
+    },
+    [
+      { role: 'system', content: system },
+      { role: 'user', content: parts },
+    ],
+  )
+
+  const raw = outcome.text.trim()
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) {
+    throw new Error(russian ? 'Модель вернула не JSON.' : 'The model did not return JSON.')
+  }
+  const parsed = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>
+  const textField = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+  const number = (value: unknown, fallback: number, min: number, max: number): number => {
+    const parsedNumber = typeof value === 'number' ? value : Number(value)
+    if (!Number.isFinite(parsedNumber)) return fallback
+    return Math.max(min, Math.min(max, Math.round(parsedNumber)))
+  }
+
+  const stats: Record<string, number> = {}
+  const rawStats = (parsed.stats ?? {}) as Record<string, unknown>
+  for (const name of ['Сила', 'Ловкость', 'Воля', 'Харизма']) {
+    stats[name] = number(rawStats[name], 10, 3, 18)
+  }
+  const maxHp = number(parsed.maxHp, 12, 1, 999)
+  const hp = number(parsed.hp, maxHp, 0, maxHp)
+  const inventory = Array.isArray(parsed.inventory)
+    ? parsed.inventory
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+        .slice(0, 6)
+    : []
+
+  return {
+    name: request.name.trim() || textField(parsed.name) || (russian ? 'Путник' : 'Wanderer'),
+    role: textField(parsed.role) || request.role,
+    bio: textField(parsed.bio),
+    level: number(parsed.level, 1, 1, 20),
+    hp,
+    maxHp,
+    stats,
+    inventory,
+  }
+}
+
 /** How strictly the model should reproduce the book at the given setting. */
 export function adherenceGuidance(
   adherence: number,

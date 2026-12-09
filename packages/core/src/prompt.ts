@@ -49,6 +49,7 @@ export function stateSummary(state: GameState): string {
     `Место: ${state.location}`,
     `Время: ${clockText(state.clock.day, state.clock.minute)}`,
     `Персонаж: ${character.name}, уровень ${character.level}`,
+    character.bio ? `О персонаже: ${character.bio}` : '',
     `Здоровье: ${character.hp}/${character.maxHp}`,
     `Характеристики: ${stats}`,
     `Инвентарь: ${inventory}`,

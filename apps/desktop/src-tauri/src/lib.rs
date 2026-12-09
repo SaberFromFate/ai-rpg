@@ -126,6 +126,15 @@ pub fn run() {
             engine::model_list,
             engine::model_delete
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // The local llama-server is a child process; without this hook it
+            // survives the window and keeps the model in memory.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<engine::EngineState>() {
+                    engine::stop_server(&state);
+                }
+            }
+        });
 }

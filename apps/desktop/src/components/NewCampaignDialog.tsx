@@ -4,7 +4,7 @@ import { Button } from '@airpg/ui'
 import { createInitialState, DEFAULT_MODULES, type Choice, type GameState, type ToolModules } from '@airpg/core'
 import { activeProvider } from '../lib/engine'
 import { loadProviders, type ProviderSettings } from '../lib/providers'
-import { extractBookProfile, generateOpening } from '../lib/bookProfile'
+import { extractBookProfile, generateCharacter, generateOpening } from '../lib/bookProfile'
 import {
   bookCharacters,
   bookProfile,
@@ -48,6 +48,18 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [bookMode, setBookMode] = useState<BookMode>('plot')
   const [premise, setPremise] = useState('')
   const [name, setName] = useState('')
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [role, setRole] = useState('')
+  const [bio, setBio] = useState('')
+  const [level, setLevel] = useState(1)
+  const [hp, setHp] = useState(12)
+  const [maxHp, setMaxHp] = useState(12)
+  const [statRows, setStatRows] = useState<Array<{ name: string; value: number }>>(() =>
+    Object.entries(createInitialState().character.stats).map(([name, value]) => ({ name, value })),
+  )
+  const [items, setItems] = useState('')
+  const [characterBusy, setCharacterBusy] = useState(false)
+  const [characterStatus, setCharacterStatus] = useState<string | null>(null)
   const [modules, setModules] = useState<ToolModules>({ ...DEFAULT_MODULES })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -75,6 +87,90 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
     ? { ...selectedProvider, disableThinking: !reasoning }
     : null
   const providerAvailable = Boolean(modelProvider)
+  const selectedBooks = books.filter((item) => bookIds.includes(item.id))
+  const book = selectedBooks[0] ?? null
+  const singleBook = selectedBooks.length === 1 ? selectedBooks[0] : null
+
+  const openEditor = (next: boolean) => {
+    setEditorOpen(next)
+    if (!next) return
+    if (charMode === 'hero') {
+      const hero = heroes.find((entry) => entry.name === heroId)
+      if (hero) {
+        setRole(hero.role)
+        setBio(hero.description)
+      }
+    } else if (!bio.trim() && description.trim()) {
+      setBio(description)
+    }
+  }
+
+  const clamp = (value: number, min: number, max: number): number =>
+    Math.max(min, Math.min(max, Math.round(Number.isFinite(value) ? value : min)))
+
+  const statsRecord = (): Record<string, number> => {
+    const result: Record<string, number> = {}
+    for (const row of statRows) {
+      const label = row.name.trim()
+      if (!label || label in result) continue
+      result[label] = clamp(row.value, 1, 30)
+    }
+    return Object.keys(result).length > 0 ? result : { ...createInitialState().character.stats }
+  }
+
+  const startingInventory = () =>
+    items
+      .split(/[\n,;]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 12)
+      .map((item) => ({ name: item, quantity: 1 }))
+
+  const generateHero = async () => {
+    const provider = modelProvider
+    if (!provider) {
+      setError(t('campaign.character.needProvider'))
+      return
+    }
+    setCharacterBusy(true)
+    setCharacterStatus(null)
+    setError(null)
+    try {
+      const generationBook = mode === 'book' ? (singleBook ?? selectedBooks[0] ?? null) : null
+      const profile = generationBook && profileReady ? await bookProfile(generationBook.id) : null
+      const generated = await generateCharacter({
+        provider,
+        locale,
+        mode,
+        bookId: generationBook?.id ?? null,
+        bookMode,
+        profile,
+        title:
+          title.trim() ||
+          (mode === 'book' && selectedBooks.length > 0
+            ? selectedBooks.map((item) => item.title).join(' + ')
+            : '') ||
+          (locale === 'ru' ? 'Новая история' : 'A new story'),
+        premise: premise.trim(),
+        name: charMode === 'hero' ? heroId : name,
+        role,
+        replaces: charMode === 'custom' ? replaces : '',
+      })
+      if (charMode === 'custom' && !name.trim()) setName(generated.name)
+      setRole(generated.role)
+      setBio(generated.bio)
+      setLevel(generated.level)
+      setHp(generated.hp)
+      setMaxHp(generated.maxHp)
+      setStatRows(Object.entries(generated.stats).map(([stat, value]) => ({ name: stat, value })))
+      setItems(generated.inventory.join(', '))
+      setCharacterStatus(t('campaign.character.generated'))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setCharacterBusy(false)
+    }
+  }
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -84,9 +180,14 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  const selectedBooks = books.filter((item) => bookIds.includes(item.id))
-  const book = selectedBooks[0] ?? null
-  const singleBook = selectedBooks.length === 1 ? selectedBooks[0] : null
+  // Keep the editor in sync when the player switches to another canon hero.
+  useEffect(() => {
+    if (!editorOpen || charMode !== 'hero') return
+    const hero = heroes.find((entry) => entry.name === heroId)
+    if (!hero) return
+    setRole(hero.role)
+    setBio(hero.description)
+  }, [editorOpen, charMode, heroId, heroes])
 
   // Character helpers come from the optional model profile; before it exists
   // the Rust side falls back to frequent capitalised names in the text.
@@ -181,13 +282,18 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
             : null
       const fallbackName = locale === 'ru' ? 'Путник' : 'Wanderer'
       const playerName = name.trim() || heroId || fallbackName
+      const hero = heroes.find((entry) => entry.name === heroId)
+      const castRole =
+        role.trim() ||
+        (charMode === 'hero' ? hero?.role || t('campaign.playAs.heroRole') : t('campaign.playAs.customRole'))
+      const castDescription = editorOpen ? bio.trim() : charMode === 'custom' ? description.trim() : ''
       const cast: CastMember[] =
         mode === 'book'
           ? [
               {
                 name: playerName,
-                role: charMode === 'hero' ? t('campaign.playAs.heroRole') : t('campaign.playAs.customRole'),
-                description: charMode === 'custom' ? description.trim() : '',
+                role: castRole,
+                description: castDescription,
                 replaces: charMode === 'custom' ? replaces : '',
                 player: true,
               },
@@ -228,12 +334,21 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       }
 
       setPhase(t('campaign.creating'))
+      const baseCharacter = createInitialState().character
+      const finalMaxHp = editorOpen ? clamp(maxHp, 1, 999) : baseCharacter.maxHp
+      const finalHp = editorOpen ? clamp(hp, 0, finalMaxHp) : baseCharacter.hp
       const state: GameState = createInitialState({
         location: mode === 'book' && book ? book.title : locale === 'ru' ? 'Неизвестное место' : 'Unknown place',
         character: {
-          ...createInitialState().character,
+          ...baseCharacter,
           name: playerName,
+          ...(editorOpen && bio.trim() ? { bio: bio.trim() } : {}),
+          level: editorOpen ? clamp(level, 1, 20) : baseCharacter.level,
+          hp: finalHp,
+          maxHp: finalMaxHp,
+          stats: editorOpen ? statsRecord() : baseCharacter.stats,
         },
+        inventory: editorOpen ? startingInventory() : [],
       })
       const choices: Choice[] = STARTING_CHOICES[locale].map((text) => ({ text }))
       const campaign = await createCampaign({
@@ -555,6 +670,193 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
               />
             </div>
           )}
+
+          <div className="field profile-box character-editor">
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={editorOpen}
+                onChange={(event) => openEditor(event.target.checked)}
+              />
+              <span>{t('campaign.character.toggle')}</span>
+            </label>
+            <p className="field__hint">{t('campaign.character.toggleHint')}</p>
+
+            {editorOpen ? (
+              <>
+                <div className="field__row">
+                  <Button
+                    variant="ghost"
+                    onClick={() => void generateHero()}
+                    disabled={characterBusy || busy || !providerAvailable}
+                  >
+                    {characterBusy ? t('campaign.character.generating') : t('campaign.character.generate')}
+                  </Button>
+                  {characterStatus ? <span className="value">{characterStatus}</span> : null}
+                </div>
+                <p className="field__hint">
+                  {providerAvailable ? t('campaign.character.aiHint') : t('campaign.character.needProvider')}
+                </p>
+
+                <div className="field-grid">
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-name">
+                      {t('campaign.field.character')}
+                    </label>
+                    <input
+                      id="campaign-editor-name"
+                      className="input"
+                      value={name}
+                      placeholder={locale === 'ru' ? 'Путник' : 'Wanderer'}
+                      onChange={(event) => setName(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-role">
+                      {t('campaign.character.role')}
+                    </label>
+                    <input
+                      id="campaign-editor-role"
+                      className="input"
+                      value={role}
+                      placeholder={t('campaign.character.rolePlaceholder')}
+                      onChange={(event) => setRole(event.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label className="field__label" htmlFor="campaign-editor-bio">
+                    {t('campaign.character.bio')}
+                  </label>
+                  <textarea
+                    id="campaign-editor-bio"
+                    className="input input--area"
+                    rows={4}
+                    value={bio}
+                    placeholder={t('campaign.character.bioPlaceholder')}
+                    onChange={(event) => setBio(event.target.value)}
+                  />
+                </div>
+
+                <div className="field-grid field-grid--three">
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-level">
+                      {t('campaign.character.level')}
+                    </label>
+                    <input
+                      id="campaign-editor-level"
+                      className="input"
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={level}
+                      onChange={(event) => setLevel(Number(event.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-hp">
+                      {t('campaign.character.hp')}
+                    </label>
+                    <input
+                      id="campaign-editor-hp"
+                      className="input"
+                      type="number"
+                      min={0}
+                      max={maxHp}
+                      value={hp}
+                      onChange={(event) => setHp(Number(event.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-editor-maxhp">
+                      {t('campaign.character.maxHp')}
+                    </label>
+                    <input
+                      id="campaign-editor-maxhp"
+                      className="input"
+                      type="number"
+                      min={1}
+                      max={999}
+                      value={maxHp}
+                      onChange={(event) => {
+                        const next = Number(event.target.value)
+                        setMaxHp(next)
+                        if (hp > next) setHp(next)
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="field">
+                  <span className="field__label">{t('campaign.character.stats')}</span>
+                  <div className="stat-editor">
+                    {statRows.map((row, index) => (
+                      <div className="stat-editor__row" key={index}>
+                        <input
+                          className="input"
+                          value={row.name}
+                          aria-label={t('campaign.character.statName')}
+                          placeholder={t('campaign.character.statName')}
+                          onChange={(event) =>
+                            setStatRows((current) =>
+                              current.map((entry, position) =>
+                                position === index ? { ...entry, name: event.target.value } : entry,
+                              ),
+                            )
+                          }
+                        />
+                        <input
+                          className="input stat-editor__value"
+                          type="number"
+                          min={1}
+                          max={30}
+                          aria-label={t('campaign.character.statValue')}
+                          value={row.value}
+                          onChange={(event) =>
+                            setStatRows((current) =>
+                              current.map((entry, position) =>
+                                position === index ? { ...entry, value: Number(event.target.value) } : entry,
+                              ),
+                            )
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="link-btn stat-editor__remove"
+                          aria-label={t('campaign.character.removeStat')}
+                          onClick={() => setStatRows((current) => current.filter((_, position) => position !== index))}
+                          disabled={statRows.length <= 1}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    onClick={() => setStatRows((current) => [...current, { name: '', value: 10 }])}
+                  >
+                    {t('campaign.character.addStat')}
+                  </Button>
+                </div>
+
+                <div className="field">
+                  <label className="field__label" htmlFor="campaign-editor-items">
+                    {t('campaign.character.inventory')}
+                  </label>
+                  <input
+                    id="campaign-editor-items"
+                    className="input"
+                    value={items}
+                    placeholder={t('campaign.character.inventoryPlaceholder')}
+                    onChange={(event) => setItems(event.target.value)}
+                  />
+                  <p className="field__hint">{t('campaign.character.inventoryHint')}</p>
+                </div>
+              </>
+            ) : null}
+          </div>
 
           <div className="field">
             <label className="field__label" htmlFor="campaign-premise">
