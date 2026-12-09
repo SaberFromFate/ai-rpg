@@ -8,6 +8,8 @@ export type HotkeyAction =
   | 'fullscreen'
   | 'rewind'
   | 'proceed'
+  | 'view.sidebar'
+  | 'game.focusInput'
   | 'quit'
 
 export interface HotkeyDefinition {
@@ -22,6 +24,8 @@ export interface HotkeyDefinition {
     | 'hotkeys.action.fullscreen'
     | 'hotkeys.action.rewind'
     | 'hotkeys.action.proceed'
+    | 'hotkeys.action.sidebar'
+    | 'hotkeys.action.focusInput'
     | 'hotkeys.action.quit'
 }
 
@@ -35,6 +39,8 @@ export const HOTKEY_DEFINITIONS: readonly HotkeyDefinition[] = [
   { action: 'fullscreen', labelKey: 'hotkeys.action.fullscreen' },
   { action: 'rewind', labelKey: 'hotkeys.action.rewind' },
   { action: 'proceed', labelKey: 'hotkeys.action.proceed' },
+  { action: 'view.sidebar', labelKey: 'hotkeys.action.sidebar' },
+  { action: 'game.focusInput', labelKey: 'hotkeys.action.focusInput' },
   { action: 'quit', labelKey: 'hotkeys.action.quit' },
 ]
 
@@ -44,12 +50,15 @@ export const DEFAULT_HOTKEYS: HotkeyMap = {
   'nav.library': 'Ctrl+Digit1',
   'nav.game': 'Ctrl+Digit2',
   'nav.settings': 'Ctrl+Digit3',
-  'new.campaign': 'Ctrl+KeyN',
-  'book.import': 'Ctrl+KeyO',
-  'theme.cycle': 'Ctrl+KeyT',
-  fullscreen: 'Ctrl+KeyF',
-  rewind: 'Ctrl+KeyZ',
+  // Single-key shortcuts work when the focus is not in a text field.
+  'new.campaign': 'KeyN',
+  'book.import': 'KeyO',
+  'theme.cycle': 'KeyT',
+  fullscreen: 'F11',
+  rewind: 'F8',
   proceed: 'Ctrl+Enter',
+  'view.sidebar': 'KeyB',
+  'game.focusInput': 'Slash',
   quit: 'Ctrl+KeyQ',
 }
 
@@ -121,16 +130,21 @@ export function formatHotkey(spec: string): string {
 
 /** Builds a normalised spec from a key event, or null for unsafe combinations. */
 export function hotkeyFromEvent(event: KeyboardEvent): string | null {
-  if (MODIFIER_KEYS.has(event.key)) return null
-  const hasModifier = event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
-  const isFunctionKey = /^F\d{1,2}$/.test(event.code)
-  if (!hasModifier && !isFunctionKey) return null
+  if (MODIFIER_KEYS.has(event.key) || !event.code) return null
+  // Tab and Escape are reserved for focus navigation and closing dialogs.
+  if (event.code === 'Tab' || event.code === 'Escape') return null
   const parts: string[] = []
   if (event.ctrlKey || event.metaKey) parts.push('Ctrl')
   if (event.altKey) parts.push('Alt')
   if (event.shiftKey) parts.push('Shift')
   parts.push(event.code)
   return parts.join('+')
+}
+
+/** A shortcut without Ctrl/Alt/Meta that should not fire while typing. */
+export function isPlainKey(spec: string): boolean {
+  const parsed = parse(spec)
+  return !parsed.ctrl && !parsed.alt
 }
 
 export function matchesHotkey(event: KeyboardEvent, spec: string): boolean {

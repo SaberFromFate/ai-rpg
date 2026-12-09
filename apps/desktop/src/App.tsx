@@ -23,7 +23,7 @@ import {
 import { activeProvider } from './lib/engine'
 import { extractBookProfile } from './lib/bookProfile'
 import { ensureDownloads } from './lib/downloads'
-import { matchesHotkey, type HotkeyAction } from './app/hotkeys'
+import { isPlainKey, matchesHotkey, type HotkeyAction } from './app/hotkeys'
 import { getPlatformInfo, openDevTools, setMenuLanguage, type PlatformInfo } from './lib/tauri'
 import { GameScreen } from './screens/GameScreen'
 import { LibraryScreen, type LibraryTab } from './screens/LibraryScreen'
@@ -341,6 +341,10 @@ export function App() {
         return
       }
 
+      // A plain key (or one with only Shift) is a typing character first: never
+      // hijack it inside inputs, and let a dialog own the keyboard while open.
+      if (newCampaignOpen && event.key !== 'Escape') return
+
       const bindings: Array<[HotkeyAction, () => void]> = [
         ['nav.library', () => navigate('library')],
         ['nav.game', () => navigate('game')],
@@ -351,13 +355,18 @@ export function App() {
         ['fullscreen', () => handleMenuAction('fullscreen')],
         ['rewind', () => handleMenuAction('rewind')],
         ['proceed', () => handleMenuAction('proceed')],
+        ['view.sidebar', () => window.dispatchEvent(new CustomEvent('airpg:toggle-sidebar'))],
+        ['game.focusInput', () => window.dispatchEvent(new CustomEvent('airpg:focus-input'))],
         ['quit', () => handleMenuAction('quit')],
       ]
 
       for (const [action, run] of bindings) {
         const spec = hotkeys[action]
         if (!spec || !matchesHotkey(event, spec)) continue
-        if (action === 'proceed' && isTypingTarget(event.target)) return
+        // Function keys are safe everywhere; plain letter keys are not.
+        if (isPlainKey(spec) && isTypingTarget(event.target) && !/^F\d{1,2}$/.test(event.code)) {
+          continue
+        }
         event.preventDefault()
         run()
         return
@@ -366,7 +375,7 @@ export function App() {
 
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [handleMenuAction, navigate, preferences.hotkeys])
+  }, [handleMenuAction, navigate, newCampaignOpen, preferences.hotkeys])
 
   const dismissToast = useCallback(() => setToast(null), [])
   const activeCampaignTitle = snapshot.campaigns.find((item) => item.id === activeCampaign)?.title

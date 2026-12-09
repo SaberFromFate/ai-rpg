@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Panel, Segmented, type Translate } from '@airpg/ui'
+import { Button, Panel, type Translate } from '@airpg/ui'
 import {
   DEFAULT_PROVIDER,
   loadProviders,
@@ -444,20 +444,6 @@ export function ProvidersPanel({ t }: ProvidersPanelProps) {
                   onChange={(event) => patchDraft({ maxTokens: Number(event.target.value) })}
                 />
               </div>
-            </div>
-
-            <div className="field">
-              <span className="field__label">{t('providers.field.reasoning')}</span>
-              <Segmented
-                value={draft.disableThinking ? 'off' : 'on'}
-                ariaLabel={t('providers.field.reasoning')}
-                options={[
-                  { value: 'on', label: t('providers.field.reasoningOn') },
-                  { value: 'off', label: t('providers.field.reasoningOff') },
-                ]}
-                onChange={(value) => patchDraft({ disableThinking: value === 'off' })}
-              />
-              <p className="field__hint">{t('providers.field.reasoningHint')}</p>
             </div>
 
             <div className="form__actions">

@@ -11,15 +11,18 @@ import {
   formatGb,
   hardwareInfo,
   loadLaunchOptions,
-  modelCatalog,
   modelDelete,
   modelList,
+  modelPlan,
+  modelSearch,
   saveLaunchOptions,
   type EngineInfo,
   type EngineLaunchOptions,
+  type EngineVariant,
   type EngineUpdateInfo,
   type HardwareInfo,
   type LocalModel,
+  type ModelPlan,
   type ModelSuggestion,
 } from '../lib/localEngine'
 import {
@@ -93,7 +96,7 @@ async function readBaseline(): Promise<Baseline> {
 function loadCatalog(force = false): Promise<ModelSuggestion[]> {
   if (!force && catalogCache) return Promise.resolve(catalogCache)
   if (!catalogRequest) {
-    catalogRequest = modelCatalog()
+    catalogRequest = modelSearch({ page: 0, includeUncensored: true })
       .then((list) => {
         catalogCache = list
         if (baselineCache) baselineCache = { ...baselineCache, catalog: list }
@@ -197,6 +200,14 @@ export function EnginePanel({ t }: EnginePanelProps) {
     Boolean((cached?.catalog.length ?? 0) || (catalogCache?.length ?? 0)),
   )
   const [options, setOptions] = useState<EngineLaunchOptions>(() => loadLaunchOptions())
+  const [variant, setVariant] = useState<EngineVariant>('auto')
+  const [plan, setPlan] = useState<ModelPlan | null>(null)
+  const [planBusy, setPlanBusy] = useState(false)
+  const [searchInput, setSearchInput] = useState('')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [includeUncensored, setIncludeUncensored] = useState(true)
+  const [catalogPage, setCatalogPage] = useState(0)
+  const [catalogBusy, setCatalogBusy] = useState(false)
   const handled = useRef(new Set<string>())
 
   const downloads = useSyncExternalStore(subscribeDownloads, downloadSnapshot, downloadSnapshot)
@@ -205,6 +216,10 @@ export function EnginePanel({ t }: EnginePanelProps) {
   useEffect(() => {
     saveLaunchOptions(options)
   }, [options])
+
+  useEffect(() => {
+    setPlan(null)
+  }, [selectedModel])
 
   useEffect(() => {
     let cancelled = false
@@ -302,9 +317,11 @@ export function EnginePanel({ t }: EnginePanelProps) {
     setError(null)
     setStatus(null)
     try {
-      const info = await startEngineInstall()
+      const info = await startEngineInstall(variant)
       if (info) {
         mergeEngines(engine, info)
+        setRunning(null)
+        syncCache({ running: null })
         setUpdateInfo(null)
         setStatus(t('engine.installed'))
       }
@@ -341,7 +358,14 @@ export function EnginePanel({ t }: EnginePanelProps) {
     setStatus(null)
     try {
       await engineDelete()
-      mergeEngines(engine, { engine, installed: false, path: null, running: false, port: null })
+      mergeEngines(engine, {
+        engine,
+        installed: false,
+        path: null,
+        running: false,
+        port: null,
+        variant: null,
+      })
       if (running?.engine === engine) {
         setRunning(null)
         syncCache({ running: null })
@@ -356,18 +380,102 @@ export function EnginePanel({ t }: EnginePanelProps) {
 
   const refreshModels = async () => {
     setBusy('catalog')
+    setCatalogBusy(true)
     setError(null)
     try {
-      const [list, local] = await Promise.all([loadCatalog(true), modelList()])
+      const [list, local] = await Promise.all([
+        modelSearch({ query: searchQuery, page: 0, includeUncensored }),
+        modelList(),
+      ])
       setCatalog(list)
-      setModels(local)
+      setCatalogPage(0)
       setCatalogLoaded(true)
+      setModels(local)
+      catalogCache = list
       syncCache({ catalog: list, models: local })
       setSelectedModel((current) => current ?? local[0]?.path ?? null)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
       setBusy(null)
+      setCatalogBusy(false)
+    }
+  }
+
+  const searchCatalog = async (query: string) => {
+    setSearchQuery(query)
+    setBusy('catalog')
+    setCatalogBusy(true)
+    setError(null)
+    try {
+      const list = await modelSearch({ query, page: 0, includeUncensored })
+      setCatalog(list)
+      setCatalogPage(0)
+      setCatalogLoaded(true)
+      catalogCache = list
+      syncCache({ catalog: list })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setBusy(null)
+      setCatalogBusy(false)
+    }
+  }
+
+  const loadMore = async () => {
+    setCatalogBusy(true)
+    setError(null)
+    try {
+      const next = catalogPage + 1
+      const list = await modelSearch({
+        query: searchQuery,
+        page: next,
+        includeUncensored,
+      })
+      setCatalog((current) => {
+        const seen = new Set(current.map((item) => item.id))
+        const merged = [...current, ...list.filter((item) => !seen.has(item.id))]
+        catalogCache = merged
+        syncCache({ catalog: merged })
+        return merged
+      })
+      setCatalogPage(next)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setCatalogBusy(false)
+    }
+  }
+
+  const computePlan = async () => {
+    if (!selectedModel) {
+      setError(t('engine.needModel'))
+      return
+    }
+    setPlanBusy(true)
+    setError(null)
+    try {
+      const result = await modelPlan(selectedModel, contextSize, options.cacheType)
+      setPlan(result)
+      setContextSize(result.context)
+      setOptions((current) => ({
+        ...current,
+        gpuLayers: result.gpuLayers,
+        cpuMoe: result.cpuMoe,
+        cpuMoeLayers: result.cpuMoeLayers,
+        threads: result.threads,
+        batch: result.batch,
+        ubatch: result.ubatch,
+        cacheType: result.cacheType,
+        flashAttn: result.flashAttn,
+        kvOffload: result.kvOffload,
+        noMmap: result.noMmap,
+      }))
+      setStatus(t('engine.planReady'))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setPlanBusy(false)
     }
   }
 
@@ -416,36 +524,59 @@ export function EnginePanel({ t }: EnginePanelProps) {
       const moe = suggestion?.moe || isMoeName(local?.file ?? selectedModel)
       const vram = hardware?.totalVramGb ?? 0
       const size = local?.sizeGb ?? 0
-      // A rough layer budget: Q4 keeps about 0.16 GB per layer. When the model
-      // does not fit, offload only the layers the GPU can actually hold instead
-      // of asking llama.cpp for every layer and getting an OOM.
-      const autoLayers =
-        vram <= 0 ? 0 : size <= vram * 0.85 ? 99 : Math.max(1, Math.floor((vram * 0.85) / 0.16))
 
-      let cpuMoe = options.cpuMoe
-      if (cpuMoe === 'auto') {
-        cpuMoe = moe && size > vram * 0.9 ? 'all' : 'off'
+      let effective = options
+      let effectiveContext = contextSize
+      // `auto` means "ask the GGUF metadata", not the old 0.16 GB per layer
+      // guess: real block counts, GQA head counts and MoE expert counts decide
+      // how much of this exact model fits.
+      if (options.gpuLayers === null) {
+        const automatic = await modelPlan(selectedModel, contextSize, options.cacheType)
+        setPlan(automatic)
+        setContextSize(automatic.context)
+        effectiveContext = automatic.context
+        effective = {
+          ...options,
+          gpuLayers: automatic.gpuLayers,
+          cpuMoe: automatic.cpuMoe,
+          cpuMoeLayers: automatic.cpuMoeLayers,
+          threads: automatic.threads,
+          batch: automatic.batch,
+          ubatch: automatic.ubatch,
+          cacheType: automatic.cacheType,
+          flashAttn: automatic.flashAttn,
+          kvOffload: automatic.kvOffload,
+          noMmap: automatic.noMmap,
+        }
+        setOptions(effective)
+      } else if (options.cpuMoe === 'auto') {
+        effective = {
+          ...options,
+          cpuMoe: moe && size > vram * 0.9 ? 'all' : 'off',
+        }
       }
-      if (!moe) cpuMoe = 'off'
+      if (effective.cpuMoe === 'layers' && effective.cpuMoeLayers <= 0) {
+        effective = { ...effective, cpuMoe: 'off' }
+      }
 
-      // With the experts on the CPU the rest of the layers can stay on the GPU.
-      const gpuLayers =
-        options.gpuLayers ?? (moe && cpuMoe === 'all' ? (vram > 0 ? 99 : 0) : autoLayers)
-
+      const cpuMoe = effective.cpuMoe === 'auto' ? 'off' : effective.cpuMoe
       const url = await engineStart({
         engine: activeEngine,
         modelPath: selectedModel,
         port,
-        context: contextSize,
-        gpuLayers,
+        context: effectiveContext,
+        gpuLayers: effective.gpuLayers ?? 0,
         cpuMoe,
-        cpuMoeLayers: options.cpuMoeLayers,
-        tensorSplit: options.tensorSplit.trim() || undefined,
-        flashAttn: options.flashAttn,
-        kvOffload: options.kvOffload,
-        threads: options.threads > 0 ? options.threads : undefined,
-        noMmap: options.noMmap,
-        extraArgs: options.extraArgs.trim() || undefined,
+        cpuMoeLayers: effective.cpuMoeLayers,
+        tensorSplit: effective.tensorSplit.trim() || undefined,
+        flashAttn: effective.flashAttn,
+        kvOffload: effective.kvOffload,
+        threads: effective.threads > 0 ? effective.threads : undefined,
+        noMmap: effective.noMmap,
+        extraArgs: effective.extraArgs.trim() || undefined,
+        batch: effective.batch > 0 ? effective.batch : undefined,
+        ubatch: effective.ubatch > 0 ? effective.ubatch : undefined,
+        cacheType: effective.cacheType,
       })
       const nextRunning = await engineStatus()
       setRunning(nextRunning)
@@ -549,6 +680,28 @@ export function EnginePanel({ t }: EnginePanelProps) {
       </Panel>
 
       <Panel title={t('engine.runtime')}>
+        <div className="field">
+          <label className="field__label" htmlFor="engine-variant">
+            {t('engine.variant')}
+          </label>
+          <select
+            id="engine-variant"
+            className="input"
+            value={variant}
+            onChange={(event) => setVariant(event.target.value as EngineVariant)}
+          >
+            <option value="auto">{t('engine.variantAuto')}</option>
+            <option value="cuda">{t('engine.variantCuda')}</option>
+            <option value="vulkan">{t('engine.variantVulkan')}</option>
+            <option value="cpu">{t('engine.variantCpu')}</option>
+          </select>
+          <p className="field__hint">{t('engine.variantHint')}</p>
+          {engines.llama?.variant ? (
+            <p className="hint">
+              {t('engine.variantInstalled', { variant: engines.llama.variant })}
+            </p>
+          ) : null}
+        </div>
         <div className="engine-list">
           {(['llama'] as const).map((engine) => {
             const info = engines[engine]
@@ -666,6 +819,35 @@ export function EnginePanel({ t }: EnginePanelProps) {
         }
       >
         <p className="hint hint--top">{t('engine.catalogHint')}</p>
+        <div className="field__row">
+          <input
+            className="input"
+            value={searchInput}
+            placeholder={t('engine.searchPlaceholder')}
+            onChange={(event) => setSearchInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                void searchCatalog(searchInput)
+              }
+            }}
+          />
+          <Button variant="ghost" onClick={() => void searchCatalog(searchInput)} disabled={catalogBusy}>
+            {t('engine.search')}
+          </Button>
+        </div>
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={includeUncensored}
+            onChange={(event) => {
+              setIncludeUncensored(event.target.checked)
+              void searchCatalog(searchQuery)
+            }}
+          />
+          <span>{t('engine.includeUncensored')}</span>
+        </label>
+        <p className="field__hint">{t('engine.includeUncensoredHint')}</p>
         {!catalogLoaded ? (
           <p className="hint">{t('engine.loading')}</p>
         ) : (
@@ -695,6 +877,11 @@ export function EnginePanel({ t }: EnginePanelProps) {
                       {model.toolSupport ? (
                         <span className="model-item__badge model-item__badge--tools">
                           {t('engine.toolsBadge')}
+                        </span>
+                      ) : null}
+                      {model.uncensored ? (
+                        <span className="model-item__badge model-item__badge--uncensored">
+                          {t('engine.uncensoredBadge')}
                         </span>
                       ) : null}
                       {local ? (
@@ -744,6 +931,19 @@ export function EnginePanel({ t }: EnginePanelProps) {
             })}
           </ul>
         )}
+        <div className="settings__row">
+          <span className="value">
+            {t('engine.page', { page: catalogPage + 1, count: catalog.length })}
+          </span>
+          <span className="form__spacer" />
+          <Button
+            variant="ghost"
+            onClick={() => void loadMore()}
+            disabled={catalogBusy || catalog.length === 0}
+          >
+            {catalogBusy ? t('engine.loading') : t('engine.more')}
+          </Button>
+        </div>
       </Panel>
 
       <Panel title={t('engine.launch')}>
@@ -778,6 +978,22 @@ export function EnginePanel({ t }: EnginePanelProps) {
                   {t('common.delete')}
                 </Button>
               </div>
+            </div>
+
+            <div className="field">
+              <div className="field__row">
+                <Button variant="ghost" onClick={() => void computePlan()} disabled={planBusy}>
+                  {planBusy ? t('engine.planning') : t('engine.plan')}
+                </Button>
+                <span className="value">{plan?.summary ?? t('engine.planHint')}</span>
+              </div>
+              {plan?.warnings.length ? (
+                <ul className="turn__warnings">
+                  {plan.warnings.map((warning, index) => (
+                    <li key={index}>{warning}</li>
+                  ))}
+                </ul>
+              ) : null}
             </div>
 
             <div className="field-grid">
@@ -923,6 +1139,25 @@ export function EnginePanel({ t }: EnginePanelProps) {
                   }
                 />
                 <p className="field__hint">{t('engine.threadsHint')}</p>
+              </div>
+              <div className="field">
+                <label className="field__label" htmlFor="engine-cache">
+                  {t('engine.cacheType')}
+                </label>
+                <select
+                  id="engine-cache"
+                  className="input"
+                  value={options.cacheType}
+                  onChange={(event) =>
+                    setOptions((current) => ({ ...current, cacheType: event.target.value }))
+                  }
+                >
+                  <option value="f16">{t('engine.cacheF16')}</option>
+                  <option value="q8_0">{t('engine.cacheQ8')}</option>
+                  <option value="q5_1">{t('engine.cacheQ5')}</option>
+                  <option value="q4_0">{t('engine.cacheQ4')}</option>
+                </select>
+                <p className="field__hint">{t('engine.cacheTypeHint')}</p>
               </div>
             </div>
 

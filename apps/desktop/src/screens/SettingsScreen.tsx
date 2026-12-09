@@ -4,10 +4,17 @@ import { HotkeysPanel } from '../components/HotkeysPanel'
 import { ProvidersPanel } from '../components/ProvidersPanel'
 import { UpdatePanel } from '../components/UpdatePanel'
 import {
+  GAP_MAX,
+  GAP_MIN,
+  LINE_HEIGHT_MAX,
+  LINE_HEIGHT_MIN,
   MEASURE_MAX,
   MEASURE_MIN,
   PROSE_SIZE_MAX,
   PROSE_SIZE_MIN,
+  TRACKING_MAX,
+  TRACKING_MIN,
+  type Accent,
   type Preferences,
   type Theme,
 } from '../app/preferences'
@@ -46,6 +53,21 @@ const THEMES: ReadonlyArray<{ value: Theme; labelKey: 'settings.theme.dark' | 's
   { value: 'dark', labelKey: 'settings.theme.dark' },
   { value: 'light', labelKey: 'settings.theme.light' },
   { value: 'sepia', labelKey: 'settings.theme.sepia' },
+]
+
+const ACCENTS: ReadonlyArray<{ value: Accent; labelKey:
+  | 'settings.accent.ember'
+  | 'settings.accent.gold'
+  | 'settings.accent.teal'
+  | 'settings.accent.violet'
+  | 'settings.accent.rose'
+  | 'settings.accent.blue' }> = [
+  { value: 'ember', labelKey: 'settings.accent.ember' },
+  { value: 'gold', labelKey: 'settings.accent.gold' },
+  { value: 'teal', labelKey: 'settings.accent.teal' },
+  { value: 'violet', labelKey: 'settings.accent.violet' },
+  { value: 'rose', labelKey: 'settings.accent.rose' },
+  { value: 'blue', labelKey: 'settings.accent.blue' },
 ]
 
 export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform }: SettingsScreenProps) {
@@ -93,6 +115,39 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 <p className="hint">{t('settings.appearance.themeHint')}</p>
               </Panel>
 
+              <Panel title={t('settings.appearance.accent')}>
+                <Segmented
+                  value={preferences.accent}
+                  ariaLabel={t('settings.appearance.accent')}
+                  options={ACCENTS.map((entry) => ({ value: entry.value, label: t(entry.labelKey) }))}
+                  onChange={(accent) => onChange({ accent })}
+                />
+                <p className="hint">{t('settings.appearance.accentHint')}</p>
+              </Panel>
+
+              <Panel title={t('settings.appearance.proseFont')}>
+                <Segmented
+                  value={preferences.proseFont}
+                  ariaLabel={t('settings.appearance.proseFont')}
+                  options={[
+                    { value: 'serif', label: t('settings.appearance.fontSerif') },
+                    { value: 'sans', label: t('settings.appearance.fontSans') },
+                  ]}
+                  onChange={(proseFont) => onChange({ proseFont: proseFont as 'serif' | 'sans' })}
+                />
+                <Segmented
+                  value={preferences.proseAlign}
+                  ariaLabel={t('settings.appearance.align')}
+                  options={[
+                    { value: 'left', label: t('settings.appearance.alignLeft') },
+                    { value: 'justify', label: t('settings.appearance.alignJustify') },
+                  ]}
+                  onChange={(proseAlign) =>
+                    onChange({ proseAlign: proseAlign as 'left' | 'justify' })
+                  }
+                />
+              </Panel>
+
               <Panel title={t('settings.appearance.proseSize')} aside={<span className="value">{preferences.proseSize} px</span>}>
                 <input
                   className="range"
@@ -123,10 +178,70 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 <div className="settings__row">
                   <Button
                     variant="ghost"
-                    onClick={() => onChange({ proseSize: 18, measure: 68 })}
+                    onClick={() =>
+                      onChange({
+                        proseSize: 18,
+                        measure: 68,
+                        proseFont: 'serif',
+                        lineHeight: 1.72,
+                        paragraphGap: 1.05,
+                        letterSpacing: 0,
+                        proseAlign: 'left',
+                        accent: 'ember',
+                        reduceMotion: false,
+                      })
+                    }
                   >
                     {t('common.reset')}
                   </Button>
+                </div>
+              </Panel>
+
+              <Panel
+                title={t('settings.appearance.typography')}
+                aside={<span className="value">{preferences.lineHeight.toFixed(2)}</span>}
+              >
+                <label className="field__label" htmlFor="pref-line-height">
+                  {t('settings.appearance.lineHeight')}
+                </label>
+                <input
+                  id="pref-line-height"
+                  className="range"
+                  type="range"
+                  min={LINE_HEIGHT_MIN}
+                  max={LINE_HEIGHT_MAX}
+                  step={0.02}
+                  value={preferences.lineHeight}
+                  onChange={(event) => onChange({ lineHeight: Number(event.target.value) })}
+                />
+                <label className="field__label" htmlFor="pref-gap">
+                  {t('settings.appearance.paragraphGap')}: {preferences.paragraphGap.toFixed(2)} em
+                </label>
+                <input
+                  id="pref-gap"
+                  className="range"
+                  type="range"
+                  min={GAP_MIN}
+                  max={GAP_MAX}
+                  step={0.05}
+                  value={preferences.paragraphGap}
+                  onChange={(event) => onChange({ paragraphGap: Number(event.target.value) })}
+                />
+                <label className="field__label" htmlFor="pref-tracking">
+                  {t('settings.appearance.letterSpacing')}: {preferences.letterSpacing.toFixed(2)} px
+                </label>
+                <input
+                  id="pref-tracking"
+                  className="range"
+                  type="range"
+                  min={TRACKING_MIN}
+                  max={TRACKING_MAX}
+                  step={0.05}
+                  value={preferences.letterSpacing}
+                  onChange={(event) => onChange({ letterSpacing: Number(event.target.value) })}
+                />
+                <div className="preview">
+                  <p className="prose">{t('settings.appearance.preview')}</p>
                 </div>
               </Panel>
 
@@ -149,6 +264,15 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                   <span>{t('settings.appearance.autoHideSidebar')}</span>
                 </label>
                 <p className="hint">{t('settings.appearance.autoHideSidebarHint')}</p>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={preferences.reduceMotion}
+                    onChange={(event) => onChange({ reduceMotion: event.target.checked })}
+                  />
+                  <span>{t('settings.appearance.reduceMotion')}</span>
+                </label>
+                <p className="hint">{t('settings.appearance.reduceMotionHint')}</p>
               </Panel>
             </>
           ) : null}
@@ -185,7 +309,7 @@ export function SettingsScreen({ t, preferences, onChange, tab, onTab, platform 
                 <dl className="about__rows">
                   <div className="about__row">
                     <dt>{t('settings.about.version')}</dt>
-                    <dd>{platform?.version ?? '0.3.1'}</dd>
+                    <dd>{platform?.version ?? '0.3.3'}</dd>
                   </div>
                   <div className="about__row">
                     <dt>{t('settings.about.platform')}</dt>

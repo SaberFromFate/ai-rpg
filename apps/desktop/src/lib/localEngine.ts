@@ -11,10 +11,13 @@ export interface HardwareInfo {
   arch: string
   cpu: string
   cores: number
+  physicalCores: number
   ramGb: number
   gpus: GpuInfo[]
   totalVramGb: number
 }
+
+export type EngineVariant = 'auto' | 'cuda' | 'vulkan' | 'cpu' | 'metal'
 
 export interface EngineInfo {
   engine: 'llama'
@@ -22,12 +25,31 @@ export interface EngineInfo {
   path: string | null
   running: boolean
   port: number | null
+  variant: 'cuda' | 'vulkan' | 'cpu' | 'metal' | null
 }
 
 export interface EngineUpdateInfo {
   current: string | null
   latest: string | null
   updateAvailable: boolean
+  variant: 'cuda' | 'vulkan' | 'cpu' | 'metal' | null
+}
+
+export interface ModelPlan {
+  layers: number
+  context: number
+  gpuLayers: number
+  cpuMoe: 'off' | 'all' | 'layers'
+  cpuMoeLayers: number
+  batch: number
+  ubatch: number
+  threads: number
+  cacheType: string
+  flashAttn: boolean
+  kvOffload: boolean
+  noMmap: boolean
+  summary: string
+  warnings: string[]
 }
 
 export interface ModelSuggestion {
@@ -46,6 +68,8 @@ export interface ModelSuggestion {
   active: string
   /** The family is known to emit OpenAI-style tool calls reliably. */
   toolSupport: boolean
+  /** Alignment-removed / mature-content fine-tune. */
+  uncensored: boolean
 }
 
 export interface LocalModel {
@@ -75,8 +99,8 @@ export async function engineInfo(): Promise<EngineInfo> {
   return invoke<EngineInfo>('engine_info', { engine: 'llama' })
 }
 
-export async function engineInstall(): Promise<EngineInfo> {
-  return invoke<EngineInfo>('engine_install', { engine: 'llama' })
+export async function engineInstall(variant: EngineVariant = 'auto'): Promise<EngineInfo> {
+  return invoke<EngineInfo>('engine_install', { engine: 'llama', variant })
 }
 
 export async function engineDelete(): Promise<void> {
@@ -89,6 +113,32 @@ export async function engineUpdateInfo(): Promise<EngineUpdateInfo> {
 
 export async function modelCatalog(): Promise<ModelSuggestion[]> {
   return invoke<ModelSuggestion[]>('model_catalog')
+}
+
+export interface ModelSearchOptions {
+  query?: string
+  page?: number
+  includeUncensored?: boolean
+}
+
+export async function modelSearch(options: ModelSearchOptions = {}): Promise<ModelSuggestion[]> {
+  return invoke<ModelSuggestion[]>('model_search', {
+    query: options.query ?? null,
+    page: options.page ?? 0,
+    includeUncensored: options.includeUncensored ?? false,
+  })
+}
+
+export async function modelPlan(
+  modelPath: string,
+  requestedContext: number,
+  cacheType?: string,
+): Promise<ModelPlan> {
+  return invoke<ModelPlan>('model_plan', {
+    modelPath,
+    requestedContext,
+    cacheType: cacheType ?? null,
+  })
 }
 
 export async function modelDownload(url: string, fileName: string): Promise<LocalModel> {
@@ -119,6 +169,10 @@ export interface EngineStartOptions {
   threads?: number
   noMmap?: boolean
   extraArgs?: string
+  batch?: number
+  ubatch?: number
+  /** `f16`, `q8_0`, `q5_1`, `q4_0` … */
+  cacheType?: string
 }
 
 export async function engineStart(options: EngineStartOptions): Promise<string> {
@@ -147,6 +201,9 @@ export interface EngineLaunchOptions {
   threads: number
   noMmap: boolean
   extraArgs: string
+  batch: number
+  ubatch: number
+  cacheType: string
 }
 
 const LAUNCH_KEY = 'airpg.engine.launch.v1'
@@ -161,6 +218,9 @@ export const DEFAULT_LAUNCH_OPTIONS: EngineLaunchOptions = {
   threads: 0,
   noMmap: false,
   extraArgs: '',
+  batch: 0,
+  ubatch: 0,
+  cacheType: 'f16',
 }
 
 export function loadLaunchOptions(): EngineLaunchOptions {
@@ -187,6 +247,11 @@ export function loadLaunchOptions(): EngineLaunchOptions {
       threads: typeof parsed.threads === 'number' ? Math.max(0, Math.round(parsed.threads)) : 0,
       noMmap: typeof parsed.noMmap === 'boolean' ? parsed.noMmap : false,
       extraArgs: typeof parsed.extraArgs === 'string' ? parsed.extraArgs : '',
+      batch:
+        typeof parsed.batch === 'number' ? Math.max(0, Math.round(parsed.batch)) : 0,
+      ubatch:
+        typeof parsed.ubatch === 'number' ? Math.max(0, Math.round(parsed.ubatch)) : 0,
+      cacheType: typeof parsed.cacheType === 'string' ? parsed.cacheType : 'f16',
     }
   } catch {
     return DEFAULT_LAUNCH_OPTIONS

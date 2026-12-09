@@ -90,6 +90,10 @@ export interface CampaignSummary {
   bookAdherence: number
   /** Model-written opening scene, shown before the first turn. */
   opening: string | null
+  /** Provider chosen for this campaign; null means "use the active one". */
+  providerId: string | null
+  /** Whether the model may use hidden reasoning tokens. */
+  reasoning: boolean
   modules: ToolModules
   cast: CastMember[]
   turns: number
@@ -128,6 +132,8 @@ export interface NewCampaignInput {
   bookMode: BookMode
   bookAdherence: number
   opening: string | null
+  providerId?: string | null
+  reasoning?: boolean
   state: GameState
   choices: Choice[]
   modules: ToolModules
@@ -220,6 +226,15 @@ export async function saveCampaign(
 
 export async function deleteCampaign(campaignId: string): Promise<void> {
   await invoke('campaign_delete', { campaignId })
+}
+
+/** Per-campaign model setup: provider id and reasoning toggle. */
+export async function updateCampaignMeta(
+  campaignId: string,
+  providerId: string | null,
+  reasoning: boolean | null,
+): Promise<void> {
+  await invoke('campaign_meta_update', { campaignId, providerId, reasoning })
 }
 
 /** Saves a model-written opening scene for a campaign. */

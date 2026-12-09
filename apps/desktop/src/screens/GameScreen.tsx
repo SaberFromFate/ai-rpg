@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Icon, Panel, StatBar, type MessageKey, type Translate } from '@airpg/ui'
 import {
   DEFAULT_MODULES,
@@ -21,6 +21,7 @@ import {
   deleteLastTurn,
   saveCampaign,
   setCampaignOpening,
+  updateCampaignMeta,
   type BookProfile,
   type BookScene,
   type CampaignDetail,
@@ -214,6 +215,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const [turns, setTurns] = useState<TurnRecord[]>([])
   const [providers, setProviders] = useState<ProviderSettings[]>([])
   const [providerId, setProviderId] = useState<string>(() => window.localStorage.getItem(PROVIDER_KEY) ?? '')
+  const [reasoning, setReasoning] = useState(true)
   const [pending, setPending] = useState<Pending | null>(null)
   const [stage, setStage] = useState<TurnStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -230,6 +232,18 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const runToken = useRef(0)
   const runPromise = useRef<Promise<void> | null>(null)
   const feedRef = useRef<HTMLDivElement>(null)
+  const composerRef = useRef<HTMLTextAreaElement>(null)
+
+  useEffect(() => {
+    const toggle = () => setSidebarOpen((value) => !value)
+    const focus = () => composerRef.current?.focus()
+    window.addEventListener('airpg:toggle-sidebar', toggle)
+    window.addEventListener('airpg:focus-input', focus)
+    return () => {
+      window.removeEventListener('airpg:toggle-sidebar', toggle)
+      window.removeEventListener('airpg:focus-input', focus)
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -241,6 +255,8 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         setModules(normalizeModules(value.campaign.modules))
         setChoices(value.choices)
         setTurns(value.turns)
+        setReasoning(value.campaign.reasoning !== false)
+        if (value.campaign.providerId) setProviderId(value.campaign.providerId)
       })
       .catch((reason: unknown) => {
         if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason))
@@ -302,7 +318,19 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     loadScene(detail.campaign.chapter, detail.campaign.bookCursor)
   }, [detail, loadScene])
 
-  const provider = activeProvider(providerId || null)
+  const provider = useMemo(
+    () =>
+      providers.find((item) => item.id === providerId) ??
+      providers[0] ??
+      activeProvider(providerId || null),
+    [providers, providerId],
+  )
+  // Reasoning is a campaign-level choice: the same provider may be used with
+  // and without it in different campaigns.
+  const modelProvider = useMemo(
+    () => (provider ? { ...provider, disableThinking: !reasoning } : null),
+    [provider, reasoning],
+  )
 
   useEffect(() => {
     if (provider && provider.id !== providerId) {
@@ -310,6 +338,14 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       window.localStorage.setItem(PROVIDER_KEY, provider.id)
     }
   }, [provider, providerId])
+
+  const changeReasoning = useCallback(
+    (value: boolean) => {
+      setReasoning(value)
+      void updateCampaignMeta(campaignId, null, value).catch(() => undefined)
+    },
+    [campaignId],
+  )
 
   useEffect(() => {
     const node = feedRef.current
@@ -348,7 +384,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       const action = rawAction.trim()
       if (!action || pending || !state) return
 
-      if (!provider) {
+      if (!modelProvider) {
         setError(t('game.noProvider'))
         return
       }
@@ -438,7 +474,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
 
           const alive = () => token === runToken.current
           const result = await runScene({
-            provider,
+            provider: modelProvider,
             state,
             turns: turns.map((turn) => ({ action: turn.action, narration: turn.narration })),
             action,
@@ -514,7 +550,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         }
       }
     },
-    [campaignId, detail, locale, modules, pending, persist, provider, state, t, turns],
+    [campaignId, detail, locale, modelProvider, modules, pending, persist, state, t, turns],
   )
 
   /** Stops the model and rolls the campaign back to the turn before this one. */
@@ -549,12 +585,12 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   }, [campaignId, choices, detail, modules, pending, state, turns.length])
 
   const writeOpening = useCallback(async () => {
-    if (!detail || !provider || openingBusy) return
+    if (!detail || !modelProvider || openingBusy) return
     setOpeningBusy(true)
     setError(null)
     try {
       const text = await generateOpening({
-        provider,
+        provider: modelProvider,
         locale,
         title: detail.campaign.title,
         premise: detail.campaign.premise ?? '',
@@ -573,7 +609,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     } finally {
       setOpeningBusy(false)
     }
-  }, [campaignId, detail, locale, openingBusy, profile, provider])
+  }, [campaignId, detail, locale, modelProvider, openingBusy, profile])
 
   /** Copies the campaign setup exactly as it was created: no turns. */
   const copySetup = useCallback(async () => {
@@ -900,6 +936,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         >
           {error ? <p className="form-error">{error}</p> : null}
           <textarea
+            ref={composerRef}
             className="composer__input"
             rows={2}
             placeholder={t('game.freePlaceholder')}
@@ -923,6 +960,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                   onChange={(event) => {
                     setProviderId(event.target.value)
                     window.localStorage.setItem(PROVIDER_KEY, event.target.value)
+                    void updateCampaignMeta(campaignId, event.target.value, null).catch(() => undefined)
                   }}
                   title={t('game.provider')}
                 >
@@ -937,6 +975,14 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                   {t('game.setupProvider')}
                 </button>
               )}
+              <label className="checkbox checkbox--inline" title={t('game.reasoningHint')}>
+                <input
+                  type="checkbox"
+                  checked={reasoning}
+                  onChange={(event) => changeReasoning(event.target.checked)}
+                />
+                <span>{t('game.reasoning')}</span>
+              </label>
             </div>
             <Button variant="primary" icon="send" type="submit" disabled={pending !== null || !draft.trim()}>
               {pending ? t('game.thinking') : t('game.send')}

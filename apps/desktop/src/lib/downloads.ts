@@ -5,6 +5,7 @@ import {
   modelDownload,
   type DownloadProgress,
   type EngineInfo,
+  type EngineVariant,
   type LocalModel,
 } from './localEngine'
 
@@ -171,13 +172,13 @@ export async function startModelDownload(
  * so the panel can cancel whatever engine transfer is currently listed. The
  * promise is cached so a remounted panel can attach to the same install.
  */
-export function startEngineInstall(): Promise<EngineInfo | null> {
+export function startEngineInstall(variant: EngineVariant = 'auto'): Promise<EngineInfo | null> {
   ensureDownloads()
   const existing = engineJobs.get('llama')
   if (existing) return existing
   const job = (async () => {
     try {
-      return await engineInstall()
+      return await engineInstall(variant)
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason)
       const active = downloadSnapshot().entries.find(

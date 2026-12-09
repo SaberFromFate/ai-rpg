@@ -271,13 +271,24 @@ button {
   max-width: var(--prose-measure);
   font-family: var(--font-prose);
   font-size: var(--prose-size);
-  line-height: 1.72;
+  line-height: var(--prose-line-height, 1.72);
+  letter-spacing: var(--prose-tracking, 0);
+  text-align: var(--prose-align, left);
   color: var(--text);
-  margin: 0 0 1.05em;
+  margin: 0 0 var(--prose-gap, 1.05em);
   user-select: text;
   cursor: text;
   hyphens: auto;
   text-wrap: pretty;
+}
+
+html[data-motion='reduced'] *,
+html[data-motion='reduced'] *::before,
+html[data-motion='reduced'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
 .prose--past {

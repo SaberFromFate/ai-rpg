@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager, State};
 
 pub struct Db(pub Mutex<Connection>);
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -33,6 +33,10 @@ fn default_book_mode() -> String {
 
 fn default_adherence() -> f64 {
     0.7
+}
+
+fn default_reasoning() -> bool {
+    true
 }
 
 fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -83,6 +87,9 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     }
     if version < 5 {
         migrate_v5(connection)?;
+    }
+    if version < 6 {
+        migrate_v6(connection)?;
     }
     Ok(())
 }
@@ -209,6 +216,22 @@ fn migrate_v5(connection: &Connection) -> Result<(), String> {
              ALTER TABLE campaigns ADD COLUMN book_adherence REAL NOT NULL DEFAULT 0.7;
              ALTER TABLE campaigns ADD COLUMN opening TEXT;
              PRAGMA user_version = 5;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Per-campaign model settings: the provider is part of the campaign setup, not
+/// a global toggle, and reasoning can be switched from the game window. This is
+/// also the hook the 0.4 multiplayer work needs: every participant can carry
+/// their own provider and reasoning choice.
+fn migrate_v6(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "BEGIN;
+             ALTER TABLE campaigns ADD COLUMN reasoning INTEGER NOT NULL DEFAULT 1;
+             PRAGMA user_version = 6;
              COMMIT;",
         )
         .map_err(|error| error.to_string())?;
@@ -355,6 +378,10 @@ pub struct CampaignSummary {
     pub book_adherence: f64,
     /// Model-written opening scene, shown before the first player turn.
     pub opening: Option<String>,
+    /// Provider chosen when the campaign was created (or last changed).
+    pub provider_id: Option<String>,
+    /// Whether the model may spend tokens on hidden reasoning.
+    pub reasoning: bool,
     pub modules: ToolModules,
     /// Player character and the book hero they replace.
     pub cast: Vec<CastMember>,
@@ -405,6 +432,10 @@ pub struct NewCampaign {
     pub book_adherence: f64,
     #[serde(default)]
     pub opening: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default = "default_reasoning")]
+    pub reasoning: bool,
     pub state: Value,
     pub choices: Value,
     #[serde(default)]
@@ -444,6 +475,8 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
         book_cursor: row.get("book_cursor").unwrap_or(0),
         book_adherence: row.get("book_adherence").unwrap_or(0.7),
         opening: row.get("opening").unwrap_or(None),
+        provider_id: row.get("provider_id").unwrap_or(None),
+        reasoning: row.get::<_, i64>("reasoning").map(|value| value != 0).unwrap_or(true),
         modules: row
             .get::<_, String>("modules_json")
             .ok()
@@ -466,8 +499,8 @@ const BOOK_SELECT: &str = "SELECT b.id, b.title, b.author, b.format, b.chapter_c
    FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id";
 
 const CAMPAIGN_SELECT: &str = "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
-        c.chapter, c.book_mode, c.book_cursor, c.book_adherence, c.opening, c.modules_json,
-        c.cast_json, c.created_at, c.updated_at,
+        c.chapter, c.book_mode, c.book_cursor, c.book_adherence, c.opening, c.provider_id,
+        c.reasoning, c.modules_json, c.cast_json, c.created_at, c.updated_at,
         (SELECT COUNT(*) FROM turns t WHERE t.campaign_id = c.id) AS turn_count
    FROM campaigns c LEFT JOIN books b ON b.id = c.book_id";
 
@@ -1054,8 +1087,8 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
     let timestamp = now_ms();
     connection
         .execute(
-            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, book_adherence, opening, state_json, choices_json, modules_json, cast_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, book_adherence, opening, provider_id, reasoning, state_json, choices_json, modules_json, cast_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
             params![
                 id,
                 input.title.trim(),
@@ -1065,6 +1098,8 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
                 input.book_mode,
                 input.book_adherence.clamp(0.0, 1.0),
                 input.opening,
+                input.provider_id,
+                input.reasoning as i64,
                 serde_json::to_string(&input.state).unwrap_or_else(|_| "{}".to_string()),
                 serde_json::to_string(&input.choices).unwrap_or_else(|_| "[]".to_string()),
                 serde_json::to_string(&input.modules).unwrap_or_else(|_| "{}".to_string()),
@@ -1166,6 +1201,28 @@ pub fn campaign_save(
                 now_ms(),
                 book_cursor
             ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Changes the model setup of an existing campaign. `None` leaves a field as is;
+/// passing a provider id switches the campaign to that provider from now on.
+#[tauri::command]
+pub fn campaign_meta_update(
+    db: State<'_, Db>,
+    campaign_id: String,
+    provider_id: Option<String>,
+    reasoning: Option<bool>,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    connection
+        .execute(
+            "UPDATE campaigns SET
+                provider_id = CASE WHEN ?2 = '' THEN NULL ELSE COALESCE(?2, provider_id) END,
+                reasoning = COALESCE(?3, reasoning), updated_at = ?4
+              WHERE id = ?1",
+            params![campaign_id, provider_id, reasoning.map(|value| value as i64), now_ms()],
         )
         .map_err(|error| error.to_string())?;
     Ok(())

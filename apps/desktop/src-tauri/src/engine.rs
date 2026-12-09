@@ -54,6 +54,7 @@ pub struct HardwareInfo {
     pub arch: String,
     pub cpu: String,
     pub cores: usize,
+    pub physical_cores: usize,
     pub ram_gb: f64,
     pub gpus: Vec<GpuInfo>,
     pub total_vram_gb: f64,
@@ -67,6 +68,8 @@ pub struct EngineInfo {
     pub path: Option<String>,
     pub running: bool,
     pub port: Option<u16>,
+    /// Installed backend: `cuda`, `vulkan`, `metal` or `cpu`.
+    pub variant: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -105,6 +108,8 @@ pub struct ModelSuggestion {
     pub active: String,
     /// The family is known to emit OpenAI-style tool calls reliably.
     pub tool_support: bool,
+    /// Alignment-removed / mature-content fine-tune.
+    pub uncensored: bool,
 }
 
 #[derive(Serialize)]
@@ -362,6 +367,7 @@ fn probe_hardware() -> HardwareInfo {
         .map(|cpu| cpu.brand().trim().to_string())
         .unwrap_or_else(|| "Unknown CPU".to_string());
     let cores = system.cpus().len();
+    let physical_cores = system.physical_core_count().unwrap_or(cores).max(1);
     let ram_gb = (system.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0;
 
     let mut gpus = nvidia_gpus();
@@ -375,6 +381,7 @@ fn probe_hardware() -> HardwareInfo {
         arch: std::env::consts::ARCH.to_string(),
         cpu,
         cores,
+        physical_cores,
         ram_gb,
         gpus,
         total_vram_gb,
@@ -719,37 +726,139 @@ fn extract(archive: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-fn asset_suffix(has_gpu: bool) -> &'static str {
+/// Concrete runtime backend requested by the user or chosen automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineVariant {
+    Auto,
+    Cuda,
+    Vulkan,
+    Cpu,
+    Metal,
+}
+
+impl EngineVariant {
+    fn parse(value: Option<&str>) -> EngineVariant {
+        match value.unwrap_or("auto").trim().to_lowercase().as_str() {
+            "cuda" => EngineVariant::Cuda,
+            "vulkan" | "vulkan-cuda" => EngineVariant::Vulkan,
+            "cpu" => EngineVariant::Cpu,
+            "metal" => EngineVariant::Metal,
+            _ => EngineVariant::Auto,
+        }
+    }
+
+}
+
+/// Picks the backend for this machine. CUDA is faster on NVIDIA, Vulkan covers
+/// AMD/Intel, and Metal is the only option on Apple Silicon.
+fn resolve_variant(requested: EngineVariant, hardware: &HardwareInfo) -> EngineVariant {
+    if cfg!(target_os = "macos") {
+        return EngineVariant::Metal;
+    }
+    let nvidia = !nvidia_gpus().is_empty()
+        || hardware
+            .gpus
+            .iter()
+            .any(|gpu| gpu.name.to_lowercase().contains("nvidia"));
+    let any_gpu = !hardware.gpus.is_empty();
+    match requested {
+        EngineVariant::Cuda => {
+            if nvidia {
+                EngineVariant::Cuda
+            } else {
+                EngineVariant::Vulkan
+            }
+        }
+        EngineVariant::Vulkan | EngineVariant::Metal => {
+            if any_gpu {
+                EngineVariant::Vulkan
+            } else {
+                EngineVariant::Cpu
+            }
+        }
+        EngineVariant::Cpu => EngineVariant::Cpu,
+        EngineVariant::Auto => {
+            if nvidia {
+                EngineVariant::Cuda
+            } else if any_gpu {
+                EngineVariant::Vulkan
+            } else {
+                EngineVariant::Cpu
+            }
+        }
+    }
+}
+
+/// Archive names to download for a backend. CUDA needs a second archive with
+/// the redistributable runtime, because the main archive does not bundle it.
+fn engine_asset_names(tag: &str, variant: EngineVariant) -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
-        if has_gpu {
-            "bin-win-vulkan-x64.zip"
-        } else {
-            "bin-win-cpu-x64.zip"
+        match variant {
+            EngineVariant::Cuda => vec![
+                format!("llama-{tag}-bin-win-cuda-12.4-x64.zip"),
+                "cudart-llama-bin-win-cuda-12.4-x64.zip".to_string(),
+            ],
+            EngineVariant::Vulkan => vec![format!("llama-{tag}-bin-win-vulkan-x64.zip")],
+            _ => vec![format!("llama-{tag}-bin-win-cpu-x64.zip")],
         }
     }
     #[cfg(target_os = "linux")]
     {
-        if has_gpu {
-            "bin-ubuntu-vulkan-x64.tar.gz"
-        } else {
-            "bin-ubuntu-x64.tar.gz"
+        match variant {
+            EngineVariant::Cuda => vec![
+                format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+                format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            ],
+            EngineVariant::Vulkan => vec![format!("llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz")],
+            _ => vec![format!("llama-{tag}-bin-ubuntu-x64.tar.gz")],
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = has_gpu;
+        let _ = variant;
         if std::env::consts::ARCH == "aarch64" {
-            "bin-macos-arm64.tar.gz"
+            vec![format!("llama-{tag}-bin-macos-arm64.tar.gz")]
         } else {
-            "bin-macos-x64.tar.gz"
+            vec![format!("llama-{tag}-bin-macos-x64.tar.gz")]
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
-        let _ = has_gpu;
-        ""
+        let _ = (tag, variant);
+        Vec::new()
     }
+}
+
+/// Which backend the files on disk actually provide.
+fn detect_variant(root: &Path) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if find_file(root, "ggml-cuda.dll").is_some() {
+            return Some("cuda".to_string());
+        }
+        if find_file(root, "ggml-vulkan.dll").is_some() {
+            return Some("vulkan".to_string());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if find_file(root, "libggml-cuda.so").is_some() {
+            return Some("cuda".to_string());
+        }
+        if find_file(root, "libggml-vulkan.so").is_some() {
+            return Some("vulkan".to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Metal is linked into the binary rather than shipped as a separate
+        // backend library, so every macOS build is a Metal build.
+        let _ = root;
+        return Some("metal".to_string());
+    }
+    #[allow(unreachable_code)]
+    Some("cpu".to_string())
 }
 
 #[derive(Deserialize)]
@@ -781,35 +890,65 @@ async fn latest_llama_release() -> Result<GitHubRelease, String> {
         .ok_or_else(|| "У llama.cpp нет релизов".to_string())
 }
 
-async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
-    let suffix = asset_suffix(!probe_hardware().gpus.is_empty());
-    if suffix.is_empty() {
+async fn install_llama(
+    app: &AppHandle,
+    requested: EngineVariant,
+) -> Result<EngineInfo, String> {
+    let hardware = probe_hardware();
+    let variant = resolve_variant(requested, &hardware);
+    let release = latest_llama_release().await?;
+    let names = engine_asset_names(&release.tag_name, variant);
+    if names.is_empty() {
         return Err("Для этой платформы нет готовой сборки llama.cpp".to_string());
     }
 
-    let release = latest_llama_release().await?;
-    let asset = release
-        .assets
-        .iter()
-        .find(|asset| asset.name.contains(suffix))
-        .ok_or_else(|| format!("В релизе {} нет сборки {suffix}", release.tag_name))?;
-
     let runtime = runtime_dir(app)?;
     let engine_dir = runtime.join("llama.cpp");
+    // A failed reinstall must not leave a half-deleted runtime behind: the new
+    // archives are unpacked next to the old engine, then swapped in at the end.
+    let staging = runtime.join("llama.cpp.new");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+
+    // The main archive usually unpacks into a versioned subfolder. Extra
+    // archives (CUDA runtime DLLs) must land next to `llama-server`, otherwise
+    // Windows cannot find them.
+    let mut target = staging.clone();
+    for (index, name) in names.iter().enumerate() {
+        let asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == *name)
+            .ok_or_else(|| format!("В релизе {} нет сборки {name}", release.tag_name))?;
+
+        // Download into a `.part` file so an interrupted transfer can resume and
+        // a failed archive never looks like a valid engine.
+        let partial = runtime.join(format!("{}.part", asset.name));
+        let archive = runtime.join(&asset.name);
+        download(app, "engine", &asset.name, &asset.browser_download_url, &partial).await?;
+        let _ = std::fs::remove_file(&archive);
+        std::fs::rename(&partial, &archive).map_err(|error| error.to_string())?;
+        extract(&archive, &target)?;
+        let _ = std::fs::remove_file(&archive);
+
+        if index == 0 {
+            if let Some(server) = find_file(&staging, &exe("llama-server")) {
+                if let Some(parent) = server.parent() {
+                    target = parent.to_path_buf();
+                }
+            }
+        }
+    }
+
+    if find_file(&staging, &exe("llama-server")).is_none() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("В архиве не найден llama-server".to_string());
+    }
     if engine_dir.exists() {
+        // Keep a small grace window for a still-exiting process on Windows.
         let _ = std::fs::remove_dir_all(&engine_dir);
     }
-    std::fs::create_dir_all(&engine_dir).map_err(|error| error.to_string())?;
-
-    // Download into a `.part` file so an interrupted transfer can resume and a
-    // failed archive never looks like a valid engine.
-    let partial = runtime.join(format!("{}.part", asset.name));
-    let archive = runtime.join(&asset.name);
-    download(app, "engine", &asset.name, &asset.browser_download_url, &partial).await?;
-    let _ = std::fs::remove_file(&archive);
-    std::fs::rename(&partial, &archive).map_err(|error| error.to_string())?;
-    extract(&archive, &engine_dir)?;
-    let _ = std::fs::remove_file(&archive);
+    std::fs::rename(&staging, &engine_dir).map_err(|error| error.to_string())?;
 
     let server = find_file(&engine_dir, &exe("llama-server"))
         .ok_or_else(|| "В архиве не найден llama-server".to_string())?;
@@ -820,6 +959,7 @@ async fn install_llama(app: &AppHandle) -> Result<EngineInfo, String> {
         path: Some(server.to_string_lossy().to_string()),
         running: false,
         port: None,
+        variant: detect_variant(&engine_dir),
     })
 }
 
@@ -860,11 +1000,24 @@ fn engine_server(app: &AppHandle, engine: &str) -> Option<PathBuf> {
 }
 
 #[tauri::command]
-pub async fn engine_install(app: AppHandle, engine: String) -> Result<EngineInfo, String> {
+pub async fn engine_install(
+    app: AppHandle,
+    state: State<'_, EngineState>,
+    engine: String,
+    variant: Option<String>,
+) -> Result<EngineInfo, String> {
     if engine != "llama" {
         return Err("Поддерживается только llama.cpp".to_string());
     }
-    install_llama(&app).await
+    // Windows keeps DLLs locked while the server runs, so a reinstall must stop
+    // it first. The provider entry remains and works again after the restart.
+    if let Ok(mut guard) = state.0.lock() {
+        if let Some(mut running) = guard.take() {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+    install_llama(&app, EngineVariant::parse(variant.as_deref())).await
 }
 
 #[tauri::command]
@@ -888,12 +1041,19 @@ pub async fn engine_info(
         .await
         .map_err(|error| format!("Поиск движка: {error}"))?;
 
+    let installed = path.is_some();
+    let variant = path
+        .as_ref()
+        .and_then(|server| server.parent())
+        .and_then(detect_variant);
+
     Ok(EngineInfo {
         engine,
-        installed: path.is_some(),
+        installed,
         path: path.map(|value| value.to_string_lossy().to_string()),
         running: running.is_some(),
         port: running,
+        variant: if installed { variant } else { None },
     })
 }
 
@@ -936,6 +1096,45 @@ pub struct EngineUpdateInfo {
     pub current: Option<String>,
     pub latest: Option<String>,
     pub update_available: bool,
+    pub variant: Option<String>,
+}
+
+/// Build number from `build 13083`, `b13083` or a trailing number. Comparing
+/// these numerically avoids `1309` looking newer than `13098` and prevents
+/// offering a downgrade when the installed build is ahead of the release.
+fn build_number(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    if let Some(index) = lower.find("build ") {
+        let digits: String = lower[index + 6..]
+            .chars()
+            .skip_while(|character| character.is_whitespace())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(value) = digits.parse::<u64>() {
+            return Some(value);
+        }
+    }
+    // Tags look like `b13098` or `prism-b12335-2a9effa`: the build number is
+    // the digit run after a standalone `b`, not the hex tail of the commit.
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b'b' {
+            continue;
+        }
+        if index > 0 && bytes[index - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let digits: String = lower[index + 1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if digits.len() >= 3 {
+            if let Ok(value) = digits.parse::<u64>() {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 /// Compares the installed llama-server with the latest GitHub release. The
@@ -948,16 +1147,17 @@ pub async fn engine_update_info(app: AppHandle) -> Result<EngineUpdateInfo, Stri
         .map_err(|error| format!("Поиск движка: {error}"))?
         .ok_or_else(|| "llama.cpp не установлен".to_string())?;
 
+    let variant = server.parent().and_then(detect_variant);
     let current = tauri::async_runtime::spawn_blocking(move || llama_version(&server))
         .await
         .map_err(|error| format!("Версия движка: {error}"))?;
     let latest = latest_llama_release().await.map(|release| release.tag_name).ok();
 
-    let update_available = match (&current, &latest) {
-        (Some(current), Some(latest)) => {
-            let number = latest.trim_start_matches('b');
-            !(current.contains(latest.as_str()) || current.contains(number))
-        }
+    // Compare only when both sides expose a build number. An unparseable
+    // version must not pretend the runtime is up to date, and an installed
+    // build newer than the latest release must not be "updated" downwards.
+    let update_available = match (current.as_deref().and_then(build_number), latest.as_deref().and_then(build_number)) {
+        (Some(current), Some(latest)) => latest > current,
         (None, Some(_)) => true,
         _ => false,
     };
@@ -966,18 +1166,40 @@ pub async fn engine_update_info(app: AppHandle) -> Result<EngineUpdateInfo, Stri
         current,
         latest,
         update_available,
+        variant,
     })
 }
 
 #[tauri::command]
 pub async fn model_catalog() -> Result<Vec<ModelSuggestion>, String> {
+    model_search(None, None, None).await
+}
+
+/// Paginated Hugging Face search. An empty query walks the curated families,
+/// a non-empty one searches every GGUF repository by name.
+#[tauri::command]
+pub async fn model_search(
+    query: Option<String>,
+    page: Option<u32>,
+    include_uncensored: Option<bool>,
+) -> Result<Vec<ModelSuggestion>, String> {
     let hardware = tauri::async_runtime::spawn_blocking(probe_hardware)
         .await
         .map_err(|error| format!("Подбор моделей: {error}"))?;
     // Prefer a live Hugging Face search so the list is not frozen at build time.
     // Offline machines still get a verified fallback list.
-    match hf_catalog(&hardware).await {
+    let page = page.unwrap_or(0);
+    match hf_catalog(
+        &hardware,
+        query.as_deref(),
+        page,
+        include_uncensored.unwrap_or(false),
+    )
+    .await
+    {
         Ok(models) if !models.is_empty() => Ok(models),
+        // "Load more" must not repeat the offline list on every page.
+        _ if page > 0 => Ok(Vec::new()),
         _ => Ok(fallback_catalog(&hardware)),
     }
 }
@@ -989,14 +1211,48 @@ const TOOL_FAMILIES: &[(&str, &str)] = &[
     ("Qwen3 GGUF", "Qwen3"),
     ("Qwen2.5 Instruct GGUF", "Qwen2.5"),
     ("Llama 3.1 Instruct GGUF", "Llama 3.1"),
+    ("Llama 3.3 Instruct GGUF", "Llama 3.3"),
     ("Mistral Nemo Instruct GGUF", "Mistral Nemo"),
+    ("Mistral Small Instruct GGUF", "Mistral Small"),
     ("Hermes 3 GGUF", "Hermes 3"),
     ("GLM-4 GGUF", "GLM-4"),
     ("DeepSeek V2 Lite GGUF", "DeepSeek V2 Lite"),
     ("Mixtral GGUF", "Mixtral"),
     ("Qwen3 30B A3B GGUF", "Qwen3 A3B"),
     ("Qwen3 235B A22B GGUF", "Qwen3 A22B"),
+    ("Gemma 3 Instruct GGUF", "Gemma 3"),
+    ("Phi 4 GGUF", "Phi 4"),
+    ("Yi 1.5 GGUF", "Yi 1.5"),
 ];
+
+/// Models with the safety alignment removed. They are often better at dark or
+/// mature prose, but their tool-call templates are less predictable, so they
+/// are offered as a separate, explicitly labelled group.
+const UNCENSORED_FAMILIES: &[(&str, &str)] = &[
+    ("abliterated GGUF", "Abliterated"),
+    ("uncensored GGUF", "Без цензуры"),
+    ("roleplay GGUF", "Roleplay"),
+    ("TheDrummer GGUF", "TheDrummer"),
+    ("Dolphin GGUF", "Dolphin"),
+    ("NSFW GGUF", "NSFW"),
+];
+
+fn is_uncensored(id: &str) -> bool {
+    let lower = id.to_lowercase();
+    [
+        "abliterat",
+        "uncensor",
+        "heretic",
+        "derestrict",
+        "nsfw",
+        "roleplay",
+        "lewd",
+        "thedrummer",
+        "dolphin",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
+}
 
 #[derive(Deserialize)]
 struct HfSibling {
@@ -1253,15 +1509,42 @@ struct HfCandidate {
     estimate_gb: f64,
 }
 
-async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, String> {
+async fn hf_catalog(
+    hardware: &HardwareInfo,
+    query: Option<&str>,
+    page: u32,
+    include_uncensored: bool,
+) -> Result<Vec<ModelSuggestion>, String> {
     let budget = model_budget(hardware);
     let client = http_client()?;
 
+    let custom = query.map(str::trim).filter(|value| !value.is_empty());
+    let mut families: Vec<(String, String)> = Vec::new();
+    if let Some(query) = custom {
+        families.push((query.to_string(), "Поиск".to_string()));
+    } else {
+        families.extend(
+            TOOL_FAMILIES
+                .iter()
+                .map(|(query, label)| ((*query).to_string(), (*label).to_string())),
+        );
+        if include_uncensored {
+            families.extend(
+                UNCENSORED_FAMILIES
+                    .iter()
+                    .map(|(query, label)| ((*query).to_string(), (*label).to_string())),
+            );
+        }
+    }
+
+    let page_size = if custom.is_some() { 40u32 } else { 18 };
+    let per_family = if custom.is_some() { 10 } else { 4 };
+    let skip = page.saturating_mul(page_size);
     let mut requests = Vec::new();
-    for (query, label) in TOOL_FAMILIES {
+    for (query, label) in families {
         let client = client.clone();
-        let query = (*query).to_string();
-        let label = (*label).to_string();
+        let limit = if custom.is_some() { "40" } else { "20" };
+        let skip = skip.to_string();
         requests.push(async move {
             let response = client
                 .get("https://huggingface.co/api/models")
@@ -1270,7 +1553,8 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
                     ("filter", "gguf"),
                     ("sort", "downloads"),
                     ("direction", "-1"),
-                    ("limit", "20"),
+                    ("limit", limit),
+                    ("skip", skip.as_str()),
                     ("full", "true"),
                 ])
                 .timeout(std::time::Duration::from_secs(20))
@@ -1299,19 +1583,7 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
             {
                 continue;
             }
-            if [
-                "heretic",
-                "uncensor",
-                "abliterat",
-                "derestrict",
-                "nsfw",
-                "roleplay",
-                "thinking",
-                "reasoning",
-            ]
-            .iter()
-            .any(|part| id_lower.contains(part))
-            {
+            if is_uncensored(&id_lower) && !include_uncensored {
                 continue;
             }
             if id_lower.contains("base") && !id_lower.contains("instruct") && !id_lower.contains("chat") {
@@ -1360,7 +1632,7 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
         }
         // Only a few largest fitting candidates per family need an exact size.
         family.sort_by(|a, b| b.estimate_gb.total_cmp(&a.estimate_gb));
-        candidates.extend(family.into_iter().take(6));
+        candidates.extend(family.into_iter().take(per_family));
     }
 
     // The same repository can match several search hints.
@@ -1414,7 +1686,17 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
         }
         seen.push(suggestion_id.clone());
 
-        let note = if candidate.moe {
+        let uncensored = is_uncensored(&candidate.id);
+        let source = if custom.is_some() {
+            candidate.id.as_str()
+        } else {
+            candidate.label.as_str()
+        };
+        let note = if uncensored {
+            format!(
+                "Hugging Face: {source}. Модель без цензуры: свободнее в тёмных и зрелых сценах, но вызов инструментов менее предсказуем."
+            )
+        } else if candidate.moe {
             format!(
                 "Hugging Face: {}. MoE — неактивные эксперты можно оставить в RAM, активные слои на GPU. Умеет вызывать инструменты.",
                 candidate.label
@@ -1445,7 +1727,8 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
             recommended: false,
             moe: candidate.moe,
             active: candidate.active,
-            tool_support: true,
+            tool_support: !uncensored,
+            uncensored,
         });
     }
 
@@ -1454,35 +1737,63 @@ async fn hf_catalog(hardware: &HardwareInfo) -> Result<Vec<ModelSuggestion>, Str
     }
 
     let mut suggestions: Vec<ModelSuggestion> = Vec::new();
-    for (_, mut models) in families {
-        models.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
-        let Some(best) = models.first().cloned() else {
-            continue;
-        };
-        let best_size = best.size_gb;
-        suggestions.push(best);
-        // Keep a faster alternative only when it is a real step down, not a
-        // toy model next to a 30B recommendation.
-        if let Some(alt) = models
-            .iter()
-            .find(|model| model.size_gb < best_size * 0.96 && model.size_gb >= (best_size * 0.6).max(3.0))
-        {
-            suggestions.push(alt.clone());
+    if custom.is_some() {
+        // A direct search should show everything that matched, not just the
+        // largest model of one family.
+        for (_, models) in families {
+            suggestions.extend(models);
+        }
+    } else {
+        for (_, mut models) in families {
+            models.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
+            let Some(best) = models.first().cloned() else {
+                continue;
+            };
+            let best_size = best.size_gb;
+            suggestions.push(best);
+            // Keep a faster alternative only when it is a real step down, not a
+            // toy model next to a 30B recommendation.
+            if let Some(alt) = models.iter().find(|model| {
+                model.size_gb < best_size * 0.96 && model.size_gb >= (best_size * 0.6).max(3.0)
+            }) {
+                suggestions.push(alt.clone());
+            }
         }
     }
 
     suggestions.sort_by(|a, b| b.size_gb.total_cmp(&a.size_gb));
-    let best_dense = suggestions.iter().find(|model| !model.moe).map(|model| model.id.clone());
-    let best_moe = suggestions.iter().find(|model| model.moe).map(|model| model.id.clone());
+    let safe = |model: &&ModelSuggestion| model.tool_support;
+    let best_dense = suggestions
+        .iter()
+        .find(|model| !model.moe && safe(model))
+        .or_else(|| suggestions.iter().find(|model| !model.moe))
+        .map(|model| model.id.clone());
+    let best_moe = suggestions
+        .iter()
+        .find(|model| model.moe && safe(model))
+        .or_else(|| suggestions.iter().find(|model| model.moe))
+        .map(|model| model.id.clone());
     for model in suggestions.iter_mut() {
         model.recommended = Some(&model.id) == best_dense.as_ref() || Some(&model.id) == best_moe.as_ref();
+    }
+    if custom.is_none() {
+        // Uncensored models must be present, but not crowd out the whole page.
+        let mut seen_uncensored = 0;
+        suggestions.retain(|model| {
+            if !model.uncensored {
+                return true;
+            }
+            seen_uncensored += 1;
+            seen_uncensored <= 6
+        });
     }
     suggestions.sort_by(|a, b| {
         b.recommended
             .cmp(&a.recommended)
+            .then(a.uncensored.cmp(&b.uncensored))
             .then(b.size_gb.total_cmp(&a.size_gb))
     });
-    suggestions.truncate(14);
+    suggestions.truncate(if custom.is_some() { 24 } else { 18 });
     Ok(suggestions)
 }
 
@@ -1620,6 +1931,7 @@ fn fallback_catalog(hardware: &HardwareInfo) -> Vec<ModelSuggestion> {
                 moe,
                 active: active.to_string(),
                 tool_support: true,
+                uncensored: false,
             },
         )
         .collect();
@@ -1711,6 +2023,454 @@ fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
+/* --------------------------- model planning --------------------------- */
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPlan {
+    pub layers: u32,
+    pub context: u32,
+    pub gpu_layers: i32,
+    pub cpu_moe: String,
+    pub cpu_moe_layers: u32,
+    pub batch: u32,
+    pub ubatch: u32,
+    pub threads: u32,
+    pub cache_type: String,
+    pub flash_attn: bool,
+    pub kv_offload: bool,
+    pub no_mmap: bool,
+    pub summary: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+enum MetaValue {
+    Num(f64),
+    Ints(Vec<u32>),
+    Text(String),
+}
+
+struct GgufReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> GgufReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let len = self.u64()? as usize;
+        Some(String::from_utf8_lossy(self.take(len)?).to_string())
+    }
+
+    /// Skips one metadata value of `kind` without interpreting it.
+    fn skip(&mut self, kind: u32) -> Option<()> {
+        match kind {
+            0 | 1 | 7 => {
+                self.take(1)?;
+            }
+            2 | 3 => {
+                self.take(2)?;
+            }
+            4 | 5 | 6 => {
+                self.take(4)?;
+            }
+            8 => {
+                let len = self.u64()? as usize;
+                self.take(len)?;
+            }
+            9 => {
+                let element = self.u32()?;
+                let count = self.u64()?;
+                for _ in 0..count.min(1_000_000) {
+                    self.skip(element)?;
+                }
+            }
+            10 | 11 | 12 => {
+                self.take(8)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Reads one metadata value into a compact representation.
+    fn value(&mut self, kind: u32) -> Option<MetaValue> {
+        match kind {
+            0 | 1 | 7 => Some(MetaValue::Num(self.u8()? as f64)),
+            2 => Some(MetaValue::Num(u16::from_le_bytes(self.take(2)?.try_into().ok()?) as f64)),
+            3 => Some(MetaValue::Num(i16::from_le_bytes(self.take(2)?.try_into().ok()?) as f64)),
+            4 => Some(MetaValue::Num(self.u32()? as f64)),
+            5 => Some(MetaValue::Num(i32::from_le_bytes(self.take(4)?.try_into().ok()?) as f64)),
+            6 => Some(MetaValue::Num(f32::from_le_bytes(self.take(4)?.try_into().ok()?) as f64)),
+            8 => Some(MetaValue::Text(self.string()?)),
+            9 => {
+                let element = self.u32()?;
+                let count = self.u64()?;
+                if count > 100_000 {
+                    return None;
+                }
+                match element {
+                    4 => {
+                        let mut values = Vec::with_capacity(count as usize);
+                        for _ in 0..count {
+                            values.push(self.u32()?);
+                        }
+                        Some(MetaValue::Ints(values))
+                    }
+                    10 => {
+                        let mut values = Vec::with_capacity(count as usize);
+                        for _ in 0..count {
+                            values.push(self.u64()? as u32);
+                        }
+                        Some(MetaValue::Ints(values))
+                    }
+                    _ => {
+                        for _ in 0..count {
+                            self.skip(element)?;
+                        }
+                        Some(MetaValue::Ints(Vec::new()))
+                    }
+                }
+            }
+            10 => Some(MetaValue::Num(self.u64()? as f64)),
+            11 => Some(MetaValue::Num(i64::from_le_bytes(self.take(8)?.try_into().ok()?) as f64)),
+            12 => Some(MetaValue::Num(f64::from_le_bytes(self.take(8)?.try_into().ok()?))),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GgufMeta {
+    architecture: String,
+    layers: u32,
+    heads: u32,
+    embd: u32,
+    kv_heads: Vec<u32>,
+    context: u32,
+    experts: u32,
+    used_experts: u32,
+}
+
+fn parse_gguf_meta(path: &Path) -> Result<GgufMeta, String> {
+    let mut file = std::fs::File::open(path).map_err(|error| format!("Модель: {error}"))?;
+    let total = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if total < 32 {
+        return Err("Файл модели слишком мал для GGUF".to_string());
+    }
+    // Headers and metadata are tiny; 32 MiB is more than enough even for models
+    // with thousands of tokens in their tokenizer metadata.
+    let mut head = vec![0u8; (total.min(32 * 1024 * 1024)) as usize];
+    use std::io::Read;
+    file.read_exact(&mut head).map_err(|error| error.to_string())?;
+
+    let mut reader = GgufReader::new(&head);
+    let magic = reader.take(4).ok_or_else(|| "Не удалось прочитать заголовок GGUF".to_string())?;
+    if magic != b"GGUF" {
+        return Err("Это не GGUF-файл".to_string());
+    }
+    let _version = reader.u32().ok_or_else(|| "Повреждён заголовок GGUF".to_string())?;
+    let _tensors = reader.u64().ok_or_else(|| "Повреждён заголовок GGUF".to_string())?;
+    let count = reader
+        .u64()
+        .ok_or_else(|| "Повреждён заголовок GGUF".to_string())?;
+
+    let mut values: HashMap<String, MetaValue> = HashMap::new();
+    for _ in 0..count.min(100_000) {
+        let key = match reader.string() {
+            Some(key) => key,
+            None => break,
+        };
+        let kind = match reader.u32() {
+            Some(kind) => kind,
+            None => break,
+        };
+        match reader.value(kind) {
+            Some(value) => {
+                values.insert(key, value);
+            }
+            None => break,
+        }
+    }
+
+    let mut meta = GgufMeta::default();
+    for (key, value) in &values {
+        match (key.as_str(), value) {
+            ("general.architecture", MetaValue::Text(value)) => meta.architecture = value.clone(),
+            ("general.name", MetaValue::Text(value)) if meta.architecture.is_empty() => {
+                let _ = value;
+            }
+            _ => {}
+        }
+    }
+    let arch = meta.architecture.clone();
+    let number = |suffix: &str| -> Option<f64> {
+        match values.get(&format!("{arch}.{suffix}")) {
+            Some(MetaValue::Num(value)) => Some(*value),
+            _ => None,
+        }
+    };
+    meta.layers = number("block_count").unwrap_or(0.0) as u32;
+    meta.heads = number("attention.head_count").unwrap_or(0.0) as u32;
+    meta.embd = number("embedding_length").unwrap_or(0.0) as u32;
+    meta.context = number("context_length").unwrap_or(0.0) as u32;
+    meta.experts = number("expert_count").unwrap_or(0.0) as u32;
+    meta.used_experts = number("expert_used_count").unwrap_or(0.0) as u32;
+    if let Some(value) = values.get(&format!("{arch}.attention.head_count_kv")) {
+        match value {
+            MetaValue::Num(value) => meta.kv_heads = vec![*value as u32],
+            MetaValue::Ints(values) => meta.kv_heads = values.clone(),
+            _ => {}
+        }
+    }
+    if meta.kv_heads.is_empty() {
+        meta.kv_heads = vec![meta.heads.max(1)];
+    }
+    Ok(meta)
+}
+
+fn kv_bytes_per_token(meta: &GgufMeta, bytes_per_element: f64) -> f64 {
+    let layers = meta.layers.max(1) as usize;
+    let head_dim = if meta.heads > 0 {
+        meta.embd.max(1) as f64 / meta.heads as f64
+    } else {
+        128.0
+    };
+    let mut total = 0.0;
+    for index in 0..layers {
+        let kv_heads = meta
+            .kv_heads
+            .get(index)
+            .or_else(|| meta.kv_heads.last())
+            .copied()
+            .unwrap_or(1) as f64;
+        // K and V, each `kv_heads * head_dim` values per layer.
+        total += 2.0 * kv_heads * head_dim * bytes_per_element;
+    }
+    total
+}
+
+/// Chooses context, offload and cache settings for one GGUF on this machine.
+#[tauri::command]
+pub async fn model_plan(
+    model_path: String,
+    requested_context: Option<u32>,
+    cache_type: Option<String>,
+) -> Result<ModelPlan, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&model_path);
+        if !path.exists() {
+            return Err("Файл модели не найден".to_string());
+        }
+        let size_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let file_gb = size_bytes as f64 / 1024.0 / 1024.0 / 1024.0;
+        let hardware = probe_hardware();
+        let mut meta = parse_gguf_meta(path).unwrap_or_default();
+        let mut warnings: Vec<String> = Vec::new();
+        if meta.layers == 0 || meta.embd == 0 {
+            warnings.push("В GGUF нет метаданных архитектуры — параметры рассчитаны приблизительно.".to_string());
+        }
+        if meta.layers == 0 {
+            meta.layers = 32;
+        }
+        if meta.heads == 0 {
+            meta.heads = 32;
+        }
+        if meta.embd == 0 {
+            meta.embd = 4096;
+        }
+        if meta.kv_heads.is_empty() {
+            meta.kv_heads = vec![(meta.heads / 4).max(1)];
+        }
+        if meta.context == 0 {
+            meta.context = 8192;
+        }
+        let layers = meta.layers;
+
+        let any_gpu = !hardware.gpus.is_empty();
+        let vram = hardware.total_vram_gb;
+        let ram = hardware.ram_gb;
+        let budget_vram = if any_gpu { (vram * 0.92 - 1.4).max(0.0) } else { 0.0 };
+        let budget_ram = (ram - 2.0).max(0.0);
+
+        let requested = requested_context.unwrap_or(16384).max(2048);
+        let mut context = requested.min(meta.context.max(2048));
+        let is_moe = meta.experts > 1;
+        let mut cache = cache_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("f16")
+            .to_string();
+        let bytes_per_element = if cache == "f16" || cache == "bf16" { 2.0 } else { 1.0625 };
+        let mut kv_gb = kv_bytes_per_token(&meta, bytes_per_element) * context as f64
+            / 1024.0 / 1024.0 / 1024.0;
+
+        // When both weights and the f16 cache barely miss the GPU, a q8_0 cache
+        // is the cheapest way to keep the requested context instead of cutting it.
+        if cache == "f16" && any_gpu && file_gb + kv_gb + 0.8 > budget_vram {
+            let q8_gb = kv_bytes_per_token(&meta, 1.0625) * context as f64
+                / 1024.0 / 1024.0 / 1024.0;
+            if file_gb + q8_gb + 0.8 <= budget_vram {
+                cache = "q8_0".to_string();
+                kv_gb = q8_gb;
+            }
+        }
+
+        // Shrink the context before silently running out of memory. A book
+        // campaign needs at least 8k to keep a chapter and the prompt together.
+        while context > 4096 && file_gb + kv_gb + 0.8 > budget_vram + budget_ram {
+            context = ((context as f64 * 0.75) as u32 / 1024 * 1024).max(4096);
+            kv_gb = kv_bytes_per_token(&meta, if cache == "f16" { 2.0 } else { 1.0625 })
+                * context as f64
+                / 1024.0 / 1024.0 / 1024.0;
+            warnings.push(format!("Контекст уменьшен до {context}: модель не помещается целиком."));
+        }
+
+        let per_layer = file_gb / layers.max(1) as f64;
+        let mut kv_offload = any_gpu;
+        let mut gpu_layers: i32;
+        let mut cpu_moe = "off".to_string();
+        let mut cpu_moe_layers = 0u32;
+
+        if is_moe {
+            let non_expert = (file_gb * 0.22).max(per_layer);
+            // The attention/shared tensors are what must stay on the GPU; the
+            // KV cache can move to RAM, which is usually the difference between
+            // "fits" and "does not fit" on a small card with a big MoE.
+            if any_gpu && non_expert + kv_gb + 0.7 > budget_vram
+                && non_expert + 0.7 <= budget_vram
+            {
+                kv_offload = false;
+                warnings.push("KV-кэш перенесён в RAM, чтобы общие слои MoE остались на GPU.".to_string());
+            }
+            let kv_on_gpu = if kv_offload { kv_gb } else { 0.0 };
+            if any_gpu && non_expert + kv_on_gpu + 0.7 <= budget_vram {
+                gpu_layers = 99;
+                cpu_moe = "all".to_string();
+                // Optionally let some experts live on the GPU when there is
+                // spare VRAM after the shared attention tensors and cache.
+                let spare = budget_vram - non_expert - kv_on_gpu - 0.7;
+                if spare > per_layer * 0.5 {
+                    let expert_gpu_layers =
+                        ((spare / (per_layer * 0.78).max(0.01)) as u32).min(layers);
+                    cpu_moe_layers = layers.saturating_sub(expert_gpu_layers);
+                    if cpu_moe_layers == 0 {
+                        cpu_moe = "off".to_string();
+                    } else if cpu_moe_layers < layers {
+                        cpu_moe = "layers".to_string();
+                    }
+                }
+            } else if any_gpu {
+                gpu_layers = 99;
+                cpu_moe = "all".to_string();
+                warnings.push("VRAM не хватает даже для общих слоёв MoE: часть работы останется на CPU.".to_string());
+            } else {
+                gpu_layers = 0;
+                cpu_moe = "off".to_string();
+            }
+            if file_gb + kv_gb > budget_ram + budget_vram {
+                warnings.push("Модель больше доступной памяти: загрузка может не завершиться.".to_string());
+            }
+        } else if any_gpu {
+            let usable_with_kv = budget_vram - 0.7;
+            if file_gb + kv_gb <= usable_with_kv {
+                gpu_layers = 99;
+            } else {
+                // Keeping the KV cache on the CPU frees VRAM for more layers.
+                kv_offload = false;
+                let layer_budget = (usable_with_kv - 0.5).max(0.0);
+                gpu_layers = (layer_budget / per_layer.max(0.0001)).floor() as i32;
+                gpu_layers = gpu_layers.clamp(0, layers as i32);
+                if gpu_layers < layers as i32 {
+                    warnings.push(format!(
+                        "На GPU помещается {gpu_layers} из {layers} слоёв; KV-кэш останется в RAM."
+                    ));
+                }
+            }
+        } else {
+            gpu_layers = 0;
+            kv_offload = false;
+            warnings.push("GPU не найдена: модель будет работать на CPU.".to_string());
+        }
+
+        if file_gb + kv_gb > budget_ram + budget_vram {
+            warnings.push("Не хватает памяти даже с учётом RAM: попробуйте модель меньше или меньший контекст.".to_string());
+        }
+
+        let threads = hardware.physical_cores.clamp(1, 64) as u32;
+        let (batch, ubatch) = if budget_vram >= 10.0 {
+            (2048, 512)
+        } else if budget_vram >= 5.0 {
+            (1024, 256)
+        } else {
+            (512, 128)
+        };
+        let flash_attn = any_gpu;
+
+        let summary = format!(
+            "{} слоёв · контекст {} · GPU {} · KV {}",
+            layers,
+            context,
+            if gpu_layers > 0 {
+                if cpu_moe == "off" {
+                    format!("{gpu_layers}/{layers}")
+                } else {
+                    format!("{layers}/{layers} (эксперты в RAM: {cpu_moe_layers})")
+                }
+            } else {
+                "0 (CPU)".to_string()
+            },
+            if cache == "f16" { "f16" } else { cache.as_str() }
+        );
+
+        Ok(ModelPlan {
+            layers,
+            context,
+            gpu_layers,
+            cpu_moe,
+            cpu_moe_layers,
+            batch,
+            ubatch,
+            threads,
+            cache_type: cache,
+            flash_attn,
+            kv_offload,
+            no_mmap: false,
+            summary,
+            warnings,
+        })
+    })
+    .await
+    .map_err(|error| format!("Расчёт параметров: {error}"))?
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn engine_start(
@@ -1728,6 +2488,9 @@ pub async fn engine_start(
     threads: Option<u32>,
     no_mmap: Option<bool>,
     extra_args: Option<String>,
+    batch: Option<u32>,
+    ubatch: Option<u32>,
+    cache_type: Option<String>,
 ) -> Result<String, String> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1746,6 +2509,9 @@ pub async fn engine_start(
             threads,
             no_mmap,
             extra_args,
+            batch,
+            ubatch,
+            cache_type,
         )
     })
     .await
@@ -1768,6 +2534,9 @@ fn start_server(
     threads: Option<u32>,
     no_mmap: Option<bool>,
     extra_args: Option<String>,
+    batch: Option<u32>,
+    ubatch: Option<u32>,
+    cache_type: Option<String>,
 ) -> Result<String, String> {
     let state = app.state::<EngineState>();
     let mut guard = state.0.lock().map_err(|_| "Движок занят".to_string())?;
@@ -1817,8 +2586,36 @@ fn start_server(
         args.push("--tensor-split".into());
         args.push(split.trim().to_string());
     }
-    if flash_attn.unwrap_or(false) {
-        args.push("-fa".into());
+    // Recent llama.cpp builds require an explicit value; a bare `-fa` consumes
+    // the next flag as its argument and aborts at startup.
+    match flash_attn {
+        Some(true) => {
+            args.push("-fa".into());
+            args.push("on".into());
+        }
+        Some(false) => {
+            args.push("-fa".into());
+            args.push("off".into());
+        }
+        None => {}
+    }
+    if let Some(cache) = cache_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "f16")
+    {
+        args.push("-ctk".into());
+        args.push(cache.to_string());
+        args.push("-ctv".into());
+        args.push(cache.to_string());
+    }
+    if let Some(count) = batch.filter(|value| *value > 0) {
+        args.push("-b".into());
+        args.push(count.to_string());
+    }
+    if let Some(count) = ubatch.filter(|value| *value > 0) {
+        args.push("-ub".into());
+        args.push(count.to_string());
     }
     if kv_offload == Some(false) {
         args.push("--no-kv-offload".into());
@@ -1846,6 +2643,22 @@ fn start_server(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    // The Linux archives ship `libggml-*` and the CUDA runtime next to the
+    // binary. The dynamic loader does not search the executable's folder unless
+    // the binary carries an rpath, so add it explicitly.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(directory) = server.parent() {
+            let mut paths = vec![directory.to_path_buf()];
+            if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                command.env("LD_LIBRARY_PATH", joined);
+            }
+        }
     }
 
     let mut child = command
@@ -1905,3 +2718,42 @@ pub fn engine_status(state: State<'_, EngineState>) -> Option<BTreeMap<String, S
     Some(map)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_build_numbers_from_real_version_lines() {
+        assert_eq!(
+            build_number("1.1.1-dev (build 13083, commit 866dc60a3)"),
+            Some(13083)
+        );
+        assert_eq!(build_number("b13098"), Some(13098));
+        assert_eq!(build_number("prism-b12335-2a9effa"), Some(12335));
+        assert_eq!(build_number("no digits here"), None);
+    }
+
+    #[test]
+    fn compares_build_numbers_numerically() {
+        let current = build_number("build 13083").unwrap();
+        let latest = build_number("b13098").unwrap();
+        assert!(latest > current);
+        // A prefix must not look "equal": 1309 is older than 13098.
+        assert!(build_number("b13098").unwrap() > build_number("build 1309").unwrap());
+    }
+
+    #[test]
+    fn kv_cache_size_scales_with_layers_and_context() {
+        let meta = GgufMeta {
+            layers: 32,
+            heads: 32,
+            embd: 4096,
+            kv_heads: vec![8; 32],
+            ..GgufMeta::default()
+        };
+        let per_token = kv_bytes_per_token(&meta, 2.0);
+        // 2 (K+V) * 32 layers * 8 kv heads * 128 head dim * 2 bytes.
+        assert!((per_token - 131_072.0).abs() < 1.0);
+    }
+}

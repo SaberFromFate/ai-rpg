@@ -1761,6 +1761,13 @@
   text-transform: none;
 }
 
+.model-item__badge--uncensored {
+  background: rgba(207, 106, 95, 0.15);
+  color: var(--danger);
+  border: 1px solid rgba(207, 106, 95, 0.35);
+  text-transform: none;
+}
+
 .model-item__meta {
   font-size: 12px;
   color: var(--text-dim);

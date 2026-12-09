@@ -3,6 +3,7 @@ import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
 import { createInitialState, DEFAULT_MODULES, type Choice, type GameState, type ToolModules } from '@airpg/core'
 import { activeProvider } from '../lib/engine'
+import { loadProviders, type ProviderSettings } from '../lib/providers'
 import { extractBookProfile, generateOpening } from '../lib/bookProfile'
 import {
   bookCharacters,
@@ -62,7 +63,18 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [extractOnStart, setExtractOnStart] = useState(true)
   const [generateOpen, setGenerateOpen] = useState(true)
   const [phase, setPhase] = useState<string | null>(null)
-  const providerAvailable = Boolean(activeProvider())
+  const [providers] = useState<ProviderSettings[]>(() =>
+    loadProviders().filter((item) => item.baseUrl.trim() && item.model.trim()),
+  )
+  const [providerId, setProviderId] = useState('')
+  const [reasoning, setReasoning] = useState(true)
+
+  const selectedProvider =
+    providers.find((item) => item.id === providerId) ?? activeProvider() ?? null
+  const modelProvider = selectedProvider
+    ? { ...selectedProvider, disableThinking: !reasoning }
+    : null
+  const providerAvailable = Boolean(modelProvider)
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -118,7 +130,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       setError(t('campaign.profile.needOneBook'))
       return
     }
-    const provider = activeProvider()
+    const provider = modelProvider
     if (!provider) {
       setError(t('campaign.profile.needProvider'))
       return
@@ -181,7 +193,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
               },
             ]
           : []
-      const provider = activeProvider()
+      const provider = modelProvider
       let profile = campaignBookId && profileReady ? await bookProfile(campaignBookId) : null
 
       // The profile is an option at campaign start, not a global setting.
@@ -232,6 +244,8 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
         bookMode,
         bookAdherence: mode === 'book' ? adherence / 100 : 0.7,
         opening,
+        providerId: provider?.id ?? null,
+        reasoning,
         state,
         choices,
         modules,
@@ -554,6 +568,41 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
               placeholder={t('campaign.field.premisePlaceholder')}
               onChange={(event) => setPremise(event.target.value)}
             />
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="campaign-provider">
+              {t('campaign.field.provider')}
+            </label>
+            {providers.length > 0 ? (
+              <select
+                id="campaign-provider"
+                className="input"
+                value={selectedProvider?.id ?? ''}
+                onChange={(event) => setProviderId(event.target.value)}
+              >
+                {providers.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label || item.model}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <p className="field__hint">{t('campaign.profile.needProvider')}</p>
+            )}
+            <p className="field__hint">{t('campaign.field.providerHint')}</p>
+          </div>
+
+          <div className="field">
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={reasoning}
+                onChange={(event) => setReasoning(event.target.checked)}
+              />
+              <span>{t('campaign.field.reasoning')}</span>
+            </label>
+            <p className="field__hint">{t('campaign.field.reasoningHint')}</p>
           </div>
 
           <div className="field">
