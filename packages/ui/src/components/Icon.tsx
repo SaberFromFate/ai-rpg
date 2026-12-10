@@ -25,6 +25,7 @@ export type IconName =
   | 'refresh'
   | 'trash'
   | 'copy'
+  | 'undo'
 
 const PATHS: Record<IconName, ReactNode> = {
   library: (
@@ -132,6 +133,12 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <rect x="8.5" y="8.5" width="11" height="12" rx="1.5" />
       <path d="M15.5 8.5V5.5A1.5 1.5 0 0 0 14 4H5.5A1.5 1.5 0 0 0 4 5.5V15a1.5 1.5 0 0 0 1.5 1.5h3" />
+    </>
+  ),
+  undo: (
+    <>
+      <path d="M8.5 5.5L4 10l4.5 4.5" />
+      <path d="M4 10h9.5a5.5 5.5 0 0 1 0 11H9" />
     </>
   ),
 }

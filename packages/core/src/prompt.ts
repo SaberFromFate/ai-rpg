@@ -1,6 +1,7 @@
 import type { ChatMessage } from './chat'
 import type { ToolDefinition } from './chat'
-import type { CharacterBio, GameState } from './types'
+import { xpToNext } from './progression'
+import type { CharacterBio, GameState, WorldInfo } from './types'
 
 export interface PromptOptions {
   language?: string
@@ -11,6 +12,16 @@ export interface PromptOptions {
 function clockText(day: number, minute: number): string {
   return `день ${day}, ${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
 }
+
+const WORLD_LABELS: Array<[keyof WorldInfo, string]> = [
+  ['name', 'мир'],
+  ['era', 'эпоха'],
+  ['places', 'места'],
+  ['factions', 'силы и фракции'],
+  ['rules', 'правила'],
+  ['tone', 'тон'],
+  ['notes', 'заметки'],
+]
 
 const BIO_LABELS: Array<[keyof CharacterBio, string]> = [
   ['gender', 'пол'],
@@ -57,6 +68,7 @@ export function stateSummary(state: GameState): string {
       const details = [
         npc.role,
         npc.relationship,
+        npc.aliases?.length ? `известен как ${npc.aliases.join(', ')}` : '',
         npc.attitude !== 0 ? `отношение ${npc.attitude > 0 ? '+' : ''}${npc.attitude}` : '',
         bioText(npc.profile),
       ]
@@ -74,8 +86,12 @@ export function stateSummary(state: GameState): string {
             .join(', ')
         : ''
       const hp = npc.hp !== undefined && npc.maxHp !== undefined ? `HP ${npc.hp}/${npc.maxHp}` : ''
+      const level = npc.level ? `уровень ${npc.level}` : ''
+      const xp =
+        npc.level !== undefined ? `опыт ${npc.xp ?? 0}/${xpToNext(npc.level)}` : ''
+      const points = npc.statPoints ? `очки характеристик ${npc.statPoints}` : ''
       const bio = bioText(npc.profile)
-      const details = [npc.role, npc.relationship, hp, stats, bio].filter(Boolean).join(', ')
+      const details = [npc.role, npc.relationship, level, xp, points, hp, stats, bio].filter(Boolean).join(', ')
       return `— ${npc.name}${details ? ` (${details})` : ''}`
     })
     .join('\n')
@@ -90,17 +106,26 @@ export function stateSummary(state: GameState): string {
   const flags = Object.entries(state.flags)
     .map(([key, value]) => `${key}=${String(value)}`)
     .join(', ')
+  const world = state.world
+    ? WORLD_LABELS.flatMap(([key, label]) => {
+        const value = state.world?.[key]
+        return value ? [`${label}: ${value}`] : []
+      }).join('\n')
+    : ''
 
   return [
     `Ход: ${state.turn}`,
     `Место: ${state.location}`,
     `Время: ${clockText(state.clock.day, state.clock.minute)}`,
-    `Персонаж: ${character.name}, уровень ${character.level}`,
+    `Персонаж: ${character.name}, уровень ${character.level}, опыт ${character.xp}/${xpToNext(character.level)}${
+      character.statPoints ? `, нераспределённых очков ${character.statPoints}` : ''
+    }`,
     character.bio ? `О персонаже: ${character.bio}` : '',
     bioText(character.profile) ? `Досье персонажа: ${bioText(character.profile)}` : '',
     `Здоровье: ${character.hp}/${character.maxHp}`,
     `Характеристики: ${stats}`,
     `Инвентарь: ${inventory}`,
+    world ? `Мир:\n${world}` : '',
     party ? `Команда (в пати, видны статы):\n${party}` : 'Команда: пусто',
     npcs ? `Знакомые:\n${npcs}` : '',
     dead ? `Погибшие знакомые:\n${dead}` : '',
@@ -149,10 +174,10 @@ export function buildSystemPrompt(
   options: PromptOptions = {},
 ): string {
   const language = options.language ?? 'русском'
-  const maxWords = options.maxWords ?? 300
+  const maxWords = options.maxWords ?? 170
   const style =
     options.style ??
-    'живое тёмное фэнтези: плотная атмосферная проза, конкретные детали, вязкий ритм, без пафоса и без сухих пересказов'
+    'живое тёмное фэнтези: точная атмосферная проза, конкретные детали, вязкий ритм, без пафоса и без сухих пересказов'
   const names = new Set(tools.map((tool) => tool.name))
   const toolNames = tools.map((tool) => tool.name).join(', ')
 
@@ -170,30 +195,47 @@ export function buildSystemPrompt(
       ? ['- Урон и лечение применяй только через character.update. Никогда не пиши числа здоровья, «−3 hp», «10/18» в тексте.']
       : []),
     ...(names.has('character.level_up')
-      ? ['- Повышай уровень через character.level_up только после настоящей вехи: завершённой арки, трудной победы, важной клятвы. За один раз не больше одного уровня; характеристики расти в сторону, подсказанную биографией героя.']
+      ? ['- Уровень поднимай через character.level_up только после настоящей вехи: завершённой арки, трудной победы, важной клятвы. Каждый уровень даёт 2 очка характеристик — распределяй их через character.update.']
+      : []),
+    ...(names.has('character.award_xp')
+      ? ['- Опыт начисляется сам за ходы, проверки, задания и победы. За крупное достижение можешь добавить character.award_xp, но не за каждую мелочь.']
       : []),
     ...(names.has('npc.update')
       ? ['- Встреченных персонажей, их отношение, связь с игроком, структурированное досье и статы сохраняй через npc.update. Погибших отмечай alive=false, спутников — party=true.']
       : []),
+    ...(names.has('npc.rename')
+      ? ['- Если персонаж назвал настоящее имя, не заводи вторую карточку: вызови npc.rename со старым именем из состояния и новым именем. Прежнее имя останется псевдонимом.']
+      : []),
     ...(names.has('npc.relationship')
       ? ['- Родство и близость (друг, жена, любовница, бывший, наставник, враг) веди через npc.relationship; не выдумывай их в прозе без фиксации.']
+      : []),
+    ...(names.has('party.set')
+      ? ['- Вступая в команду, спутник получает характеристики и здоровье: если их нет, задай их через npc.update (6 характеристик: Сила, Ловкость, Воля, Интеллект, Мудрость, Харизма).']
       : []),
     ...(names.has('rest.take')
       ? ['- Отдых, сон или лечение в безопасном месте проводи через rest.take: он восстанавливает HP и снаряжение и двигает время.']
       : []),
-    ...(names.has('quest.log') ? ['- Цели, обещания и тайны веди через quest.log; выполненные задания закрывай статусом done или failed.'] : []),
+    ...(names.has('quest.log')
+      ? ['- Цели, обещания и тайны веди через quest.log; выполненные задания закрывай статусом done или failed — за это начисляется опыт.']
+      : []),
     ...(names.has('world.flag') ? ['- Необратимые изменения мира (дверь открыта, стража поднята, ритуал начат) отмечай через world.flag.'] : []),
+    ...(names.has('world.update')
+      ? ['- Если история меняет мир целиком (город сгорел, правитель пал, магия иссякла, появилась новая сила), обнови описание мира через world.update.']
+      : []),
     ...(names.has('world.advance_time') ? ['- Если сцена занимает заметное время (сон, дорога, ожидание), вызывай world.advance_time.'] : []),
     '- Каждый ход ОБЯЗАН закончиться вызовом choices.offer с 3–4 конкретными вариантами действий. Ход без choices.offer считается ошибкой.',
     '- Важные имена, обещания и открытия сохраняй через facts.remember.',
-    '- Опирайся на досье и биографию персонажей: пол, раса, класс, прошлое, цели и особенности должны влиять на их речь, поступки и отношение к игроку.',
-    '- Диалоги и монологи пиши объёмно и характерно: у каждого голоса свой словарь, ритм, паузы, оговорки и подтекст. Не ограничивайся одной репликой и не превращай разговор в обмен сухими сообщениями.',
-    '- Сцена должна быть насыщенной: несколько абзацев, сенсорные детали (звук, свет, запах, текстура), микрожесты, внутренние реакции и последствия. Избегай пересказа и односложных описаний.',
+    `- Объём сцены — около ${maxWords} слов. Одна сцена, одно место, один отрезок времени.`,
+    '- Не повторяй то, что уже было сказано и сделано в предыдущих ходах: ни реплики, ни описания, ни мысли. Одна мысль — один раз.',
+    '- Диалог пиши только тогда, когда в сцене действительно есть кто-то, кто говорит. Реплики — по делу, живые, со своим голосом; без повторов, без монологов на пол-экрана и без разговоров «на всякий случай».',
+    '- Если собеседника нет или он молчит — не придумывай за него реплики и не заполняй тишину болтовнёй.',
+    '- Опирайся на досье и биографию персонажей: пол, раса, класс, прошлое, цели и особенности должны влиять на их речь и поступки, но не превращайся в их пересказ.',
+    '- Заканчивай сцену на моменте выбора. Не подводи итог, не пересказывай только что написанное и не пиши фраз вроде «теперь ты должен выбрать».',
     `Доступные инструменты: ${toolNames}.`,
     toolProtocol(tools),
     'Порядок работы: риск? → dice.roll / npc.check (СЛ 10 легко, 15 трудно, 20 почти невозможно) → другие изменения → проза → choices.offer.',
     'Пиши прозу один раз — в последнем сообщении вместе с choices.offer. В сообщениях с бросками и изменениями прозы быть не должно.',
-    'Не выводи вызовы инструментов, JSON и служебные пометки в тексте сцены — интерфейс покажет их отдельно.',
+    'Не выводи JSON и служебные пометки в тексте сцены. Блок <tool_call> ставь отдельной строкой, всегда закрывай </tool_call> и никогда не вставляй его внутрь абзаца прозы.',
     'Не перечисляй варианты действий в прозе: их передаёт choices.offer.',
     'Если инструмент вернул ошибку — не повторяй его вслепую, а измени описание или аргументы.',
   ]
@@ -202,7 +244,7 @@ export function buildSystemPrompt(
     'Ты — ведущий повествовательной ролевой игры. Ты пишешь одну сцену за ход.',
     `Язык повествования: ${language}. Стиль: ${style}.`,
     'Повествование — от второго лица («ты»), без списков и без мета-комментариев.',
-    `Объём: ${maxWords} слов или меньше.`,
+    `Объём: около ${maxWords} слов.`,
     '',
     'ПРАВИЛА МИРА:',
     ...rules,

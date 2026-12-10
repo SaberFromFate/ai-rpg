@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Icon, Panel, StatBar, type MessageKey, type Translate } from '@airpg/ui'
 import {
   DEFAULT_MODULES,
+  cloneState,
+  mergeNpc,
   normalizeModules,
   normalizeState,
+  xpToNext,
   type CharacterBio,
   type Choice,
   type GameState,
@@ -12,6 +15,7 @@ import {
   type ToolInvocation,
   type ToolModules,
   type TurnStatus,
+  type WorldInfo,
 } from '@airpg/core'
 import {
   appendTurn,
@@ -32,6 +36,7 @@ import {
 } from '../lib/library'
 import { cancelScene, CancelledError, activeProvider, runScene } from '../lib/engine'
 import { adherenceGuidance, generateOpening } from '../lib/bookProfile'
+import { askConfirm } from '../lib/confirm'
 import { loadProviders, saveProviders, upsertProvider, type ProviderSettings } from '../lib/providers'
 
 interface GameScreenProps {
@@ -64,6 +69,7 @@ const TOOL_LABELS: Record<string, MessageKey> = {
   'character.update': 'tool.character',
   'character.profile': 'tool.profile',
   'character.level_up': 'tool.levelUp',
+  'character.award_xp': 'tool.xp',
   'inventory.add': 'tool.inventoryAdd',
   'inventory.remove': 'tool.inventoryRemove',
   'inventory.list': 'tool.inventoryList',
@@ -71,9 +77,11 @@ const TOOL_LABELS: Record<string, MessageKey> = {
   'journal.add': 'tool.journal',
   'world.move': 'tool.move',
   'world.flag': 'tool.flag',
+  'world.update': 'tool.world',
   'world.advance_time': 'tool.time',
   'rest.take': 'tool.rest',
   'npc.update': 'tool.npc',
+  'npc.rename': 'tool.rename',
   'npc.relationship': 'tool.relationship',
   'party.set': 'tool.party',
   'quest.log': 'tool.quest',
@@ -147,6 +155,14 @@ function toolDetail(invocation: ToolInvocation, t: Translate): string {
     return `${String(args.name ?? '')}${quantity > 1 ? ` ×${quantity}` : ''}`
   }
   if (invocation.name === 'npc.update') return String(args.name ?? '')
+  if (invocation.name === 'npc.rename') return `${String(args.from ?? '')} → ${String(args.to ?? '')}`
+  if (invocation.name === 'character.award_xp') {
+    return t('tool.xpGain', { amount: Math.round(Number(args.amount) || 0) })
+  }
+  if (invocation.name === 'world.update') {
+    const keys = Object.keys(args)
+    return keys.slice(0, 3).join(', ')
+  }
   if (invocation.name === 'quest.log') return String(args.title ?? '')
   if (invocation.name === 'world.move') return String(args.location ?? '')
   if (invocation.name === 'world.flag') return String(args.key ?? '')
@@ -203,6 +219,16 @@ const BIO_FIELDS: Array<[keyof CharacterBio, MessageKey]> = [
   ['goal', 'sidebar.bio.goal'],
 ]
 
+const WORLD_FIELDS: Array<[keyof WorldInfo, MessageKey]> = [
+  ['name', 'sidebar.world.name'],
+  ['era', 'sidebar.world.era'],
+  ['places', 'sidebar.world.places'],
+  ['factions', 'sidebar.world.factions'],
+  ['rules', 'sidebar.world.rules'],
+  ['tone', 'sidebar.world.tone'],
+  ['notes', 'sidebar.world.notes'],
+]
+
 function BioBlock({ bio, t }: { bio: CharacterBio | undefined; t: Translate }) {
   if (!bio) return null
   const rows = BIO_FIELDS.flatMap(([key, label]) => {
@@ -227,15 +253,33 @@ function NpcCard({
   npc,
   t,
   showStats,
+  twinName,
+  onMerge,
 }: {
   npc: NpcState
   t: Translate
   showStats: boolean
+  /** Another card that looks like the same person under a different name. */
+  twinName?: string
+  onMerge?: (otherName: string) => void
 }) {
+  const [open, setOpen] = useState(false)
   const attitude = attitudeLabel(npc.attitude, t)
+  const hasDetails = Boolean(npc.profile || npc.notes || npc.role)
+  const hp = npc.hp !== undefined && npc.maxHp !== undefined ? { hp: npc.hp, maxHp: npc.maxHp } : null
+  const level = npc.level ?? 1
+
   return (
     <li className={['world-list__item', npc.alive === false ? 'is-dead' : ''].filter(Boolean).join(' ')}>
-      <div className="world-list__head">
+      <button
+        type="button"
+        className="world-list__head world-list__head--button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className={`world-list__chevron ${open ? 'is-open' : ''}`} aria-hidden="true">
+          ▾
+        </span>
         <strong>{npc.name}</strong>
         <span className="world-badges">
           {npc.relationship ? <span className="world-badge is-bond">{npc.relationship}</span> : null}
@@ -245,13 +289,24 @@ function NpcCard({
             <span className={`world-badge ${attitude.tone}`}>{attitude.text}</span>
           )}
         </span>
-      </div>
-      {npc.role ? <span className="world-list__role">{npc.role}</span> : null}
+      </button>
+
       {showStats ? (
         <div className="world-list__stats">
-          {npc.hp !== undefined && npc.maxHp !== undefined ? (
-            <StatBar label="HP" value={npc.hp} max={npc.maxHp} tone="danger" />
-          ) : null}
+          <div className="world-list__meta">
+            <span>{t('sidebar.levelShort', { level })}</span>
+            {npc.xp !== undefined ? (
+              <span>
+                {t('sidebar.xp')} {npc.xp}/{xpToNext(level)}
+              </span>
+            ) : null}
+            {npc.statPoints ? (
+              <span className="world-list__points">
+                {t('sidebar.pointsShort', { count: npc.statPoints })}
+              </span>
+            ) : null}
+          </div>
+          {hp ? <StatBar label="HP" value={hp.hp} max={hp.maxHp} tone="danger" /> : null}
           {npc.stats ? (
             <div className="world-list__attrs">
               {Object.entries(npc.stats).map(([name, value]) => (
@@ -263,18 +318,68 @@ function NpcCard({
           ) : null}
         </div>
       ) : null}
-      <BioBlock bio={npc.profile} t={t} />
-      {npc.notes ? <p className="world-list__note">{npc.notes}</p> : null}
+
+      {twinName && onMerge ? (
+        <button type="button" className="link-btn world-list__merge" onClick={() => onMerge(twinName)}>
+          {t('sidebar.mergeTwin', { name: twinName })}
+        </button>
+      ) : null}
+
+      {open ? (
+        <div className="world-list__body">
+          {npc.role ? <span className="world-list__role">{npc.role}</span> : null}
+          {npc.aliases?.length ? (
+            <p className="world-list__note">{t('sidebar.aliases')}: {npc.aliases.join(', ')}</p>
+          ) : null}
+          <BioBlock bio={npc.profile} t={t} />
+          {npc.notes ? <p className="world-list__note">{npc.notes}</p> : null}
+          {!hasDetails ? <p className="hint">{t('sidebar.empty')}</p> : null}
+        </div>
+      ) : null}
     </li>
   )
 }
 
-function NpcList({ npcs, t, showStats = false }: { npcs: NpcState[]; t: Translate; showStats?: boolean }) {
+function NpcList({
+  npcs,
+  t,
+  showStats = false,
+  all,
+  onMerge,
+}: {
+  npcs: NpcState[]
+  t: Translate
+  showStats?: boolean
+  /** Every known NPC, used to spot two cards for the same person. */
+  all?: NpcState[]
+  onMerge?: (keep: string, other: string) => void
+}) {
+  const raceKey = (npc: NpcState): string => npc.profile?.race?.trim().toLowerCase() ?? ''
   return (
     <ul className="world-list">
-      {npcs.map((npc, index) => (
-        <NpcCard key={`${npc.name}-${index}`} npc={npc} t={t} showStats={showStats} />
-      ))}
+      {npcs.map((npc, index) => {
+        const race = raceKey(npc)
+        const twin =
+          race && all
+            ? all.find(
+                (entry) =>
+                  entry !== npc &&
+                  entry.alive !== false &&
+                  raceKey(entry) === race &&
+                  entry.name.trim().toLowerCase() !== npc.name.trim().toLowerCase(),
+              )
+            : undefined
+        return (
+          <NpcCard
+            key={`${npc.name}-${index}`}
+            npc={npc}
+            t={t}
+            showStats={showStats}
+            twinName={twin?.name}
+            onMerge={onMerge ? (other) => onMerge(npc.name, other) : undefined}
+          />
+        )
+      })}
     </ul>
   )
 }
@@ -354,6 +459,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   )
   const [temperature, setTemperature] = useState(0.9)
   const [rewindBusy, setRewindBusy] = useState(false)
+  const [highlight, setHighlight] = useState<number | null>(null)
   const [restBusy, setRestBusy] = useState(false)
   const [scene, setScene] = useState<BookScene | null>(null)
   const [profile, setProfile] = useState<BookProfile | null>(null)
@@ -361,6 +467,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const [sidebarOpen, setSidebarOpen] = useState(
     () => !autoHideSidebar || (typeof window !== 'undefined' && window.innerWidth > 900),
   )
+  const [modulesOpen, setModulesOpen] = useState(true)
   const [cancelling, setCancelling] = useState(false)
   const [openingBusy, setOpeningBusy] = useState(false)
   const runToken = useRef(0)
@@ -780,11 +887,20 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     }
   }, [campaignId, detail, locale, modelProvider, openingBusy, profile])
 
+  /** Scrolls the story to a turn and flashes it; no state is changed. */
+  const jumpToTurn = useCallback((index: number) => {
+    const node = document.getElementById(`turn-${index}`)
+    if (!node) return
+    node.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    setHighlight(index)
+    window.setTimeout(() => setHighlight((value) => (value === index ? null : value)), 1600)
+  }, [])
+
   /** Returns to the state right after the clicked turn; later turns are dropped. */
   const rewindTo = useCallback(
     async (index: number) => {
       if (rewindBusy || pending) return
-      const ok = window.confirm(t('game.rewindConfirm'))
+      const ok = await askConfirm(t('game.rewindConfirm'), t('menu.rewind'))
       if (!ok) return
       setRewindBusy(true)
       setError(null)
@@ -805,6 +921,21 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     },
     [campaignId, pending, rewindBusy, t],
   )
+
+  // The menu item and the rewind hotkey both dispatch this event, so there is
+  // exactly one binding that actually works.
+  useEffect(() => {
+    const handler = () => {
+      if (pending) return
+      if (turns.length < 2) {
+        setNotice(t('game.rewindNothing'))
+        return
+      }
+      void rewindTo(turns.length - 2)
+    }
+    window.addEventListener('airpg:rewind', handler)
+    return () => window.removeEventListener('airpg:rewind', handler)
+  }, [pending, rewindTo, t, turns.length])
 
   /** Player-side rest: no model call, so a night cannot be refused or invented. */
   const rest = useCallback(async () => {
@@ -841,6 +972,46 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       setRestBusy(false)
     }
   }, [choices, pending, persist, restBusy, state, t])
+
+  /** Folds two cards for the same person into the one the player chose. */
+  const mergeCards = useCallback(
+    async (keepName: string, otherName: string) => {
+      if (!state || pending) return
+      const next = cloneState(state)
+      const keep = next.npcs.find((npc) => npc.name === keepName)
+      const other = next.npcs.find((npc) => npc.name === otherName)
+      if (!keep || !other) return
+      mergeNpc(keep, other)
+      next.npcs = next.npcs.filter((npc) => npc !== other)
+      try {
+        await persist(next, choices)
+        setNotice(t('game.mergeDone', { name: keep.name }))
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason))
+      }
+    },
+    [choices, pending, persist, state, t],
+  )
+
+  /** Spends one attribute point from the player's pool. */
+  const raiseStat = useCallback(
+    async (name: string) => {
+      if (!state || pending) return
+      const points = state.character.statPoints ?? 0
+      const current = state.character.stats[name]
+      if (points <= 0 || current === undefined || current >= 30) return
+      const next: GameState = {
+        ...state,
+        character: {
+          ...state.character,
+          statPoints: points - 1,
+          stats: { ...state.character.stats, [name]: current + 1 },
+        },
+      }
+      await persist(next, choices)
+    },
+    [choices, pending, persist, state],
+  )
 
   /** Drops one item (or one unit of it) without asking the model. */
   const dropItem = useCallback(
@@ -981,9 +1152,8 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                 <button
                   type="button"
                   className="chapter__jump"
-                  title={t('game.rewind')}
-                  disabled={rewindBusy || pending !== null}
-                  onClick={() => void rewindTo(turn.idx)}
+                  title={t('game.jumpToTurn')}
+                  onClick={() => jumpToTurn(turn.idx)}
                 >
                   <span className="chapter__index">{String(turn.idx + 1).padStart(2, '0')}</span>
                   <span className="chapter__title">{turn.action}</span>
@@ -993,33 +1163,57 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                     </span>
                   ) : null}
                 </button>
+                <button
+                  type="button"
+                  className="chapter__rewind"
+                  title={t('game.rewind')}
+                  aria-label={`${t('game.rewind')}: ${turn.action}`}
+                  disabled={rewindBusy || pending !== null}
+                  onClick={() => void rewindTo(turn.idx)}
+                >
+                  <Icon name="undo" size={12} />
+                </button>
               </li>
             ))}
           </ol>
         )}
 
         <div className="game__modules">
-          <h2 className="game__chaptersTitle">{t('game.modules')}</h2>
-          <p className="hint">{t('game.modulesHint')}</p>
-          <div className="module-grid module-grid--compact">
-            {MODULE_TOGGLES.map(({ key, label, hint }) => {
-              const active = modules[key]
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className={`module-toggle ${active ? 'is-active' : ''}`}
-                  aria-pressed={active}
-                  title={t(hint)}
-                  onClick={() => void toggleModule(key)}
-                  disabled={pending !== null}
-                >
-                  <span className="module-toggle__dot" aria-hidden="true" />
-                  <strong>{t(label)}</strong>
-                </button>
-              )
-            })}
-          </div>
+          <button
+            type="button"
+            className="game__chaptersTitle game__chaptersTitle--button"
+            aria-expanded={modulesOpen}
+            onClick={() => setModulesOpen((value) => !value)}
+          >
+            <span className={`panel__chevron ${modulesOpen ? 'is-open' : ''}`} aria-hidden="true">
+              ▾
+            </span>
+            {t('game.modules')}
+          </button>
+          {modulesOpen ? (
+            <>
+              <p className="hint">{t('game.modulesHint')}</p>
+              <div className="module-grid module-grid--compact">
+                {MODULE_TOGGLES.map(({ key, label, hint }) => {
+                  const active = modules[key]
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`module-toggle ${active ? 'is-active' : ''}`}
+                      aria-pressed={active}
+                      title={t(hint)}
+                      onClick={() => void toggleModule(key)}
+                      disabled={pending !== null}
+                    >
+                      <span className="module-toggle__dot" aria-hidden="true" />
+                      <strong>{t(label)}</strong>
+                    </button>
+                  )
+                })}
+              </div>
+            </>
+          ) : null}
         </div>
       </aside>
 
@@ -1057,7 +1251,11 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             ) : null}
 
             {turns.map((turn) => (
-              <div key={turn.idx} className="turn">
+              <div
+                key={turn.idx}
+                id={`turn-${turn.idx}`}
+                className={`turn ${highlight === turn.idx ? 'is-highlighted' : ''}`}
+              >
                 <p className="turn__action">
                   <span className="turn__who">{t('game.playerAction')}</span>
                   {turn.action}
@@ -1292,12 +1490,37 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             </Button>
           </div>
           <StatBar label={t('sidebar.hp')} value={character.hp} max={character.maxHp} tone="danger" />
+          <StatBar
+            label={t('sidebar.xp')}
+            value={character.xp}
+            max={xpToNext(character.level)}
+            tone="accent"
+          />
+          {character.statPoints > 0 ? (
+            <p className="character__points">
+              {t('sidebar.pointsAvailable', { count: character.statPoints })}
+            </p>
+          ) : null}
           <h3 className="subhead">{t('sidebar.stats')}</h3>
           <dl className="attrs">
             {Object.entries(character.stats).map(([label, value]) => (
               <div key={label} className="attr">
                 <dt>{label}</dt>
-                <dd>{value}</dd>
+                <dd>
+                  {value}
+                  {character.statPoints > 0 ? (
+                    <button
+                      type="button"
+                      className="attr__plus"
+                      title={t('sidebar.spendPoint')}
+                      aria-label={`${t('sidebar.spendPoint')}: ${label}`}
+                      disabled={pending !== null || value >= 30}
+                      onClick={() => void raiseStat(label)}
+                    >
+                      +
+                    </button>
+                  ) : null}
+                </dd>
               </div>
             ))}
           </dl>
@@ -1331,33 +1554,69 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           )}
         </Panel>
 
-        <Panel title={t('sidebar.party')}>
+        <Panel
+          title={t('sidebar.party')}
+          collapsible
+          storageKey="airpg.panel.party"
+          defaultOpen
+        >
           {party.length === 0 ? (
             <p className="hint">{t('sidebar.partyEmpty')}</p>
           ) : (
-            <NpcList npcs={party} t={t} showStats />
+            <NpcList
+              npcs={party}
+              t={t}
+              showStats
+              all={state.npcs}
+              onMerge={(keep, other) => void mergeCards(keep, other)}
+            />
           )}
         </Panel>
 
         {acquaintances.length > 0 ? (
-          <Panel title={t('sidebar.npcs')}>
-            <NpcList npcs={acquaintances.slice(-10)} t={t} />
+          <Panel
+            title={t('sidebar.npcs')}
+            collapsible
+            storageKey="airpg.panel.npcs"
+            defaultOpen
+          >
+            <NpcList
+              npcs={acquaintances.slice(-10)}
+              t={t}
+              all={state.npcs}
+              onMerge={(keep, other) => void mergeCards(keep, other)}
+            />
           </Panel>
         ) : null}
 
         {dead.length > 0 ? (
-          <Panel title={t('sidebar.dead')}>
+          <Panel
+            title={t('sidebar.dead')}
+            collapsible
+            storageKey="airpg.panel.dead"
+            defaultOpen={false}
+          >
             <NpcList npcs={dead} t={t} />
           </Panel>
         ) : null}
 
         {state.quests.length > 0 ? (
-          <Panel title={t('sidebar.quests')}>
+          <Panel
+            title={t('sidebar.quests')}
+            collapsible
+            storageKey="airpg.panel.quests"
+            defaultOpen
+          >
             <QuestList quests={[...activeQuests, ...state.quests.filter((quest) => quest.status !== 'active')]} />
           </Panel>
         ) : null}
 
-        <Panel title={t('sidebar.journal')}>
+        <Panel
+          title={t('sidebar.journal')}
+          collapsible
+          storageKey="airpg.panel.journal"
+          defaultOpen
+        >
           {state.facts.length === 0 && state.journal.length === 0 ? (
             <p className="hint">{t('sidebar.empty')}</p>
           ) : (
@@ -1377,7 +1636,12 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         </Panel>
 
         {Object.keys(state.flags).length > 0 ? (
-          <Panel title={t('sidebar.flags')}>
+          <Panel
+            title={t('sidebar.flags')}
+            collapsible
+            storageKey="airpg.panel.flags"
+            defaultOpen
+          >
             <ul className="chips">
               {Object.entries(state.flags).map(([key, value]) => (
                 <li key={key} className="chip" title={key}>
@@ -1385,6 +1649,27 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                 </li>
               ))}
             </ul>
+          </Panel>
+        ) : null}
+
+        {state.world ? (
+          <Panel
+            title={t('sidebar.world')}
+            collapsible
+            storageKey="airpg.panel.world"
+            defaultOpen
+          >
+            <dl className="bio-grid">
+              {WORLD_FIELDS.flatMap(([key, label]) => {
+                const value = state.world?.[key]
+                return value ? (
+                  <div key={key} className="bio-grid__row">
+                    <dt>{t(label)}</dt>
+                    <dd>{value}</dd>
+                  </div>
+                ) : []
+              })}
+            </dl>
           </Panel>
         ) : null}
       </aside>

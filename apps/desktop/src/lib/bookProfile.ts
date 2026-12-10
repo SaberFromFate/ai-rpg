@@ -7,7 +7,8 @@ import {
   type CastMember,
 } from './library'
 import type { ProviderSettings } from './providers'
-import type { CharacterBio } from '@airpg/core'
+import type { CharacterBio, WorldInfo } from '@airpg/core'
+import { DEFAULT_STATS, normalizeWorld } from '@airpg/core'
 
 function requestId(): string {
   try {
@@ -15,6 +16,101 @@ function requestId(): string {
   } catch {
     return `profile-${Date.now()}-${Math.random().toString(16).slice(2)}`
   }
+}
+
+/** First balanced JSON object in a model answer, ignoring braces in strings. */
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const text = raw
+    .replace(/^\s*```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim()
+  const start = text.indexOf('{')
+  if (start < 0) return null
+
+  const candidates: string[] = []
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') inString = true
+    else if (char === '{') depth += 1
+    else if (char === '}') {
+      depth -= 1
+      if (depth === 0) {
+        candidates.push(text.slice(start, index + 1))
+        break
+      }
+    }
+  }
+  const end = text.lastIndexOf('}')
+  if (end > start) candidates.push(text.slice(start, end + 1))
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return null
+}
+
+/**
+ * Asks the model for one JSON object and retries once when it answers with
+ * prose or an unclosed block. Local models regularly ignore the "JSON only"
+ * instruction on the first try.
+ */
+async function requestJsonObject(options: {
+  provider: ProviderSettings
+  system: string
+  user: string
+  temperature: number
+  maxTokens: number
+  russian: boolean
+}): Promise<Record<string, unknown>> {
+  const key = await loadSecret(options.provider.id)
+  const config = {
+    baseUrl: options.provider.baseUrl,
+    apiKey: key,
+    model: options.provider.model,
+    temperature: options.temperature,
+    maxTokens: options.maxTokens,
+    disableThinking: options.provider.disableThinking,
+  }
+  const strict = options.russian
+    ? 'Предыдущий ответ не был корректным JSON. Верни ТОЛЬКО один JSON-объект по схеме: без пояснений, без markdown, без текста до и после объекта.'
+    : 'Your previous answer was not valid JSON. Return ONLY one JSON object matching the schema: no prose, no markdown, nothing before or after the object.'
+
+  let raw = ''
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const outcome = await chat(
+      requestId(),
+      { ...config, temperature: attempt === 0 ? options.temperature : 0.2 },
+      [
+        { role: 'system', content: attempt === 0 ? options.system : `${options.system}\n\n${strict}` },
+        { role: 'user', content: options.user },
+      ],
+    )
+    raw = outcome.text.trim()
+    const parsed = extractJsonObject(raw)
+    if (parsed) return parsed
+  }
+
+  throw new Error(
+    options.russian
+      ? `Модель вернула не JSON. Ответ начинается так: ${raw.slice(0, 120) || 'пусто'}`
+      : `The model did not return JSON. The answer starts with: ${raw.slice(0, 120) || 'empty'}`,
+  )
 }
 
 /** Reads a representative slice of a book without sending the whole novel. */
@@ -55,7 +151,6 @@ export async function extractBookProfile(
   locale: 'ru' | 'en',
 ): Promise<BookProfile> {
   const { title, text } = await sampleBook(bookId)
-  const key = await loadSecret(provider.id)
   const russian = locale === 'ru'
 
   const system = russian
@@ -82,26 +177,14 @@ export async function extractBookProfile(
     },
   ]
 
-  const outcome = await chat(
-    requestId(),
-    {
-      baseUrl: provider.baseUrl,
-      apiKey: key,
-      model: provider.model,
-      temperature: 0.2,
-      maxTokens: Math.min(provider.maxTokens || 2048, 3072),
-      disableThinking: provider.disableThinking,
-    },
-    messages,
-  )
-
-  const raw = outcome.text.trim()
-  const start = raw.indexOf('{')
-  const end = raw.lastIndexOf('}')
-  if (start < 0 || end <= start) {
-    throw new Error(russian ? 'Модель вернула не JSON.' : 'The model did not return JSON.')
-  }
-  const parsed = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>
+  const parsed = await requestJsonObject({
+    provider,
+    system,
+    user: messages[1].content,
+    temperature: 0.2,
+    maxTokens: Math.min(provider.maxTokens || 2048, 3072),
+    russian,
+  })
   const textField = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
   const characters = Array.isArray(parsed.characters) ? parsed.characters : []
 
@@ -124,6 +207,26 @@ export async function extractBookProfile(
   }
 }
 
+/** World description as labelled lines for prompts. */
+function worldLines(world: WorldInfo | undefined, russian: boolean): string {
+  if (!world) return ''
+  const labels: Array<[keyof WorldInfo, string, string]> = [
+    ['name', 'МИР', 'WORLD'],
+    ['era', 'ЭПОХА', 'ERA'],
+    ['places', 'МЕСТА', 'PLACES'],
+    ['factions', 'СИЛЫ И ФРАКЦИИ', 'FACTIONS'],
+    ['rules', 'ПРАВИЛА', 'RULES'],
+    ['tone', 'ТОН', 'TONE'],
+    ['notes', 'ЗАМЕТКИ', 'NOTES'],
+  ]
+  return labels
+    .flatMap(([key, ru, en]) => {
+      const value = world[key]
+      return value ? [`${russian ? ru : en}: ${value}`] : []
+    })
+    .join('\n')
+}
+
 export interface CharacterRequest {
   provider: ProviderSettings
   locale: 'ru' | 'en'
@@ -131,6 +234,8 @@ export interface CharacterRequest {
   bookId: string | null
   bookMode: BookMode
   profile: BookProfile | null
+  /** Structured world description from the campaign editor. */
+  world?: WorldInfo
   title: string
   premise: string
   /** Existing name to keep (the chosen book hero, or a custom name). */
@@ -169,7 +274,7 @@ const CHARACTER_SCHEMA = `{
   "level": 1,
   "hp": 12,
   "maxHp": 12,
-  "stats": { "Сила": 10, "Ловкость": 12, "Воля": 12, "Харизма": 10 },
+  "stats": { "Сила": 10, "Ловкость": 12, "Воля": 10, "Интеллект": 10, "Мудрость": 10, "Харизма": 10 },
   "inventory": ["предмет", "предмет"]
 }`
 
@@ -243,6 +348,7 @@ export async function generateCharacter(request: CharacterRequest): Promise<Gene
   const parts = [
     `${russian ? 'КАМПАНИЯ' : 'CAMPAIGN'}: ${request.title}`,
     request.premise ? `${russian ? 'ЗАВЯЗКА' : 'PREMISE'}: ${request.premise}` : '',
+    worldLines(request.world, russian),
     request.name ? `${russian ? 'ИМЯ' : 'NAME'}: ${request.name}` : '',
     request.role ? `${russian ? 'РОЛЬ' : 'ROLE'}: ${request.role}` : '',
     request.replaces ? `${russian ? 'ЗАМЕНЯЕТ' : 'REPLACES'}: ${request.replaces}` : '',
@@ -251,30 +357,14 @@ export async function generateCharacter(request: CharacterRequest): Promise<Gene
     .filter(Boolean)
     .join('\n\n')
 
-  const key = await loadSecret(request.provider.id)
-  const outcome = await chat(
-    requestId(),
-    {
-      baseUrl: request.provider.baseUrl,
-      apiKey: key,
-      model: request.provider.model,
-      temperature: 0.8,
-      maxTokens: Math.min(request.provider.maxTokens || 1200, 1600),
-      disableThinking: request.provider.disableThinking,
-    },
-    [
-      { role: 'system', content: system },
-      { role: 'user', content: parts },
-    ],
-  )
-
-  const raw = outcome.text.trim()
-  const start = raw.indexOf('{')
-  const end = raw.lastIndexOf('}')
-  if (start < 0 || end <= start) {
-    throw new Error(russian ? 'Модель вернула не JSON.' : 'The model did not return JSON.')
-  }
-  const parsed = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>
+  const parsed = await requestJsonObject({
+    provider: request.provider,
+    system,
+    user: parts,
+    temperature: 0.8,
+    maxTokens: Math.min(request.provider.maxTokens || 1200, 1600),
+    russian,
+  })
   const textField = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
   const number = (value: unknown, fallback: number, min: number, max: number): number => {
     const parsedNumber = typeof value === 'number' ? value : Number(value)
@@ -284,8 +374,8 @@ export async function generateCharacter(request: CharacterRequest): Promise<Gene
 
   const stats: Record<string, number> = {}
   const rawStats = (parsed.stats ?? {}) as Record<string, unknown>
-  for (const name of ['Сила', 'Ловкость', 'Воля', 'Харизма']) {
-    stats[name] = number(rawStats[name], 10, 3, 18)
+  for (const name of DEFAULT_STATS) {
+    stats[name] = number(rawStats[name], name === 'Ловкость' ? 12 : 10, 3, 18)
   }
   const maxHp = number(parsed.maxHp, 12, 1, 999)
   const hp = number(parsed.hp, maxHp, 0, maxHp)
@@ -323,8 +413,93 @@ export async function generateCharacter(request: CharacterRequest): Promise<Gene
   }
 }
 
-/** How strictly the model should reproduce the book at the given setting. */
-export function adherenceGuidance(
+export interface WorldRequest {
+  provider: ProviderSettings
+  locale: 'ru' | 'en'
+  mode: 'original' | 'book'
+  profile: BookProfile | null
+  title: string
+  premise: string
+  /** Fields the player already typed: the model fills the gaps. */
+  seed?: WorldInfo
+}
+
+const WORLD_SCHEMA = `{
+  "name": "название мира, региона или города",
+  "era": "эпоха, технологии, быт",
+  "places": "ключевые места и география",
+  "factions": "силы, фракции, власти, гильдии",
+  "rules": "что возможно и невозможно: магия, боги, законы, табу",
+  "tone": "жанр, настроение, стиль",
+  "notes": "прочее, что ведущий должен помнить"
+}`
+
+/**
+ * Builds the structured world description for a new campaign. The player's own
+ * fields are kept; the model only fills the gaps.
+ */
+export async function generateWorld(request: WorldRequest): Promise<WorldInfo> {
+  const russian = request.locale === 'ru'
+  const canon = request.profile
+    ? [
+        request.profile.summary ? `${russian ? 'СЮЖЕТ' : 'PLOT'}: ${request.profile.summary}` : '',
+        request.profile.world ? `${russian ? 'МИР КНИГИ' : 'BOOK WORLD'}: ${request.profile.world}` : '',
+        request.profile.rules ? `${russian ? 'ПРАВИЛА' : 'RULES'}: ${request.profile.rules}` : '',
+        request.profile.tone ? `${russian ? 'ТОН' : 'TONE'}: ${request.profile.tone}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : ''
+
+  const system = russian
+    ? [
+        'Ты придумываешь мир для повествовательной ролевой игры.',
+        'Мир должен быть конкретным и пригодным для игры: места, силы, правила и конфликты.',
+        'Не противоречь канону книги и завязке кампании, если они даны.',
+        'Верни строго один JSON-объект без markdown и комментариев по схеме:',
+        WORLD_SCHEMA,
+      ].join('\n')
+    : [
+        'You invent a world for a narrative role-playing game.',
+        'The world must be concrete and playable: places, powers, rules and conflicts.',
+        'Do not contradict the book’s canon or the campaign premise when they are given.',
+        'Return exactly one JSON object without markdown or comments, using this schema:',
+        WORLD_SCHEMA,
+      ].join('\n')
+
+  const user = [
+    `${russian ? 'КАМПАНИЯ' : 'CAMPAIGN'}: ${request.title}`,
+    request.premise ? `${russian ? 'ЗАВЯЗКА' : 'PREMISE'}: ${request.premise}` : '',
+    canon,
+    worldLines(request.seed, russian)
+      ? `${russian ? 'УЖЕ ЗАДАНО ИГРОКОМ (сохрани)' : 'ALREADY SET BY THE PLAYER (keep it)'}:\n${worldLines(request.seed, russian)}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+
+  const parsed = await requestJsonObject({
+    provider: request.provider,
+    system,
+    user,
+    temperature: 0.9,
+    maxTokens: Math.min(request.provider.maxTokens || 900, 1200),
+    russian,
+  })
+
+  const generated = normalizeWorld({
+    ...request.seed,
+    ...Object.fromEntries(
+      Object.entries(parsed).filter(([, value]) => typeof value === 'string' && value.trim()),
+    ),
+  })
+  if (!generated) {
+    throw new Error(russian ? 'Модель не описала мир.' : 'The model did not describe the world.')
+  }
+  return generated
+}
+
+/** How strictly the model should reproduce the book at the given setting. */export function adherenceGuidance(
   adherence: number,
   locale: 'ru' | 'en',
   mode: BookMode = 'plot',
@@ -362,6 +537,8 @@ export interface OpeningRequest {
   adherence: number
   profile: BookProfile | null
   cast: CastMember[]
+  /** Structured world description from the campaign editor. */
+  world?: WorldInfo
 }
 
 /**
@@ -434,6 +611,7 @@ export async function generateOpening(request: OpeningRequest): Promise<string> 
   const parts = [
     `${russian ? 'КАМПАНИЯ' : 'CAMPAIGN'}: ${request.title}`,
     request.premise ? `${russian ? 'ЗАВЯЗКА' : 'PREMISE'}: ${request.premise}` : '',
+    worldLines(request.world, russian),
     cast ? `${russian ? 'ПЕРСОНАЖИ' : 'CHARACTERS'}:\n${cast}` : '',
     ...canon,
   ]

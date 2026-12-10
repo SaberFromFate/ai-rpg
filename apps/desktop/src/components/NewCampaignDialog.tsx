@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
-import { createInitialState, DEFAULT_MODULES, type CharacterBio, type Choice, type GameState, type ToolModules } from '@airpg/core'
+import { createInitialState, DEFAULT_MODULES, type CharacterBio, type Choice, type GameState, type ToolModules, type WorldInfo } from '@airpg/core'
 import { activeProvider } from '../lib/engine'
 import { loadProviders, type ProviderSettings } from '../lib/providers'
-import { extractBookProfile, generateCharacter, generateOpening } from '../lib/bookProfile'
+import { extractBookProfile, generateCharacter, generateOpening, generateWorld } from '../lib/bookProfile'
 import {
   bookCharacters,
   bookProfile,
@@ -69,6 +69,16 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [items, setItems] = useState('')
   const [characterBusy, setCharacterBusy] = useState(false)
   const [characterStatus, setCharacterStatus] = useState<string | null>(null)
+  const [worldOpen, setWorldOpen] = useState(false)
+  const [worldName, setWorldName] = useState('')
+  const [worldEra, setWorldEra] = useState('')
+  const [worldPlaces, setWorldPlaces] = useState('')
+  const [worldFactions, setWorldFactions] = useState('')
+  const [worldRules, setWorldRules] = useState('')
+  const [worldTone, setWorldTone] = useState('')
+  const [worldNotes, setWorldNotes] = useState('')
+  const [worldBusy, setWorldBusy] = useState(false)
+  const [worldStatus, setWorldStatus] = useState<string | null>(null)
   const [modules, setModules] = useState<ToolModules>({ ...DEFAULT_MODULES })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -135,6 +145,64 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       .slice(0, 12)
       .map((item) => ({ name: item, quantity: 1 }))
 
+  /** Structured world from the optional editor; empty fields are dropped. */
+  const worldInfo = (): WorldInfo | undefined => {
+    const world: WorldInfo = {}
+    const add = (key: keyof WorldInfo, value: string) => {
+      const trimmed = value.trim()
+      if (trimmed) world[key] = trimmed
+    }
+    add('name', worldName)
+    add('era', worldEra)
+    add('places', worldPlaces)
+    add('factions', worldFactions)
+    add('rules', worldRules)
+    add('tone', worldTone)
+    add('notes', worldNotes)
+    return Object.keys(world).length > 0 ? world : undefined
+  }
+
+  const generateWorldDraft = async () => {
+    const provider = modelProvider
+    if (!provider) {
+      setError(t('campaign.world.needProvider'))
+      return
+    }
+    setWorldBusy(true)
+    setWorldStatus(null)
+    setError(null)
+    try {
+      const generationBook = mode === 'book' ? (singleBook ?? selectedBooks[0] ?? null) : null
+      const bookProfileData = generationBook && profileReady ? await bookProfile(generationBook.id) : null
+      const generated = await generateWorld({
+        provider,
+        locale,
+        mode,
+        profile: bookProfileData,
+        title:
+          title.trim() ||
+          (mode === 'book' && selectedBooks.length > 0
+            ? selectedBooks.map((item) => item.title).join(' + ')
+            : '') ||
+          (locale === 'ru' ? 'Новая история' : 'A new story'),
+        premise: premise.trim(),
+        seed: worldInfo(),
+      })
+      setWorldName(generated.name ?? '')
+      setWorldEra(generated.era ?? '')
+      setWorldPlaces(generated.places ?? '')
+      setWorldFactions(generated.factions ?? '')
+      setWorldRules(generated.rules ?? '')
+      setWorldTone(generated.tone ?? '')
+      setWorldNotes(generated.notes ?? '')
+      setWorldStatus(t('campaign.world.generated'))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setWorldBusy(false)
+    }
+  }
+
   const characterProfile = (): CharacterBio | undefined => {
     const profile: CharacterBio = {}
     const add = (key: keyof CharacterBio, value: string) => {
@@ -184,6 +252,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
             : '') ||
           (locale === 'ru' ? 'Новая история' : 'A new story'),
         premise: premise.trim(),
+        world: worldInfo(),
         name: charMode === 'hero' ? heroId : name,
         role,
         replaces: charMode === 'custom' ? replaces : '',
@@ -368,6 +437,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
             adherence: adherence / 100,
             profile,
             cast,
+            world: worldInfo(),
           })
         } catch {
           /* an empty opening is better than a failed campaign */
@@ -380,6 +450,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       const finalHp = editorOpen ? clamp(hp, 0, finalMaxHp) : baseCharacter.hp
       const state: GameState = createInitialState({
         location: mode === 'book' && book ? book.title : locale === 'ru' ? 'Неизвестное место' : 'Unknown place',
+        ...(worldInfo() ? { world: worldInfo() } : {}),
         character: {
           ...baseCharacter,
           name: playerName,
@@ -994,6 +1065,87 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
               placeholder={t('campaign.field.premisePlaceholder')}
               onChange={(event) => setPremise(event.target.value)}
             />
+          </div>
+
+          <div className="field profile-box world-editor">
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={worldOpen}
+                onChange={(event) => setWorldOpen(event.target.checked)}
+              />
+              <span>{t('campaign.world.toggle')}</span>
+            </label>
+            <p className="field__hint">{t('campaign.world.toggleHint')}</p>
+
+            {worldOpen ? (
+              <>
+                <div className="field__row">
+                  <Button
+                    variant="ghost"
+                    onClick={() => void generateWorldDraft()}
+                    disabled={worldBusy || busy || !providerAvailable}
+                  >
+                    {worldBusy ? t('campaign.world.generating') : t('campaign.world.generate')}
+                  </Button>
+                  {worldStatus ? <span className="value">{worldStatus}</span> : null}
+                </div>
+                <p className="field__hint">
+                  {providerAvailable ? t('campaign.world.hint') : t('campaign.world.needProvider')}
+                </p>
+
+                <div className="field-grid">
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-world-name">
+                      {t('campaign.world.name')}
+                    </label>
+                    <input
+                      id="campaign-world-name"
+                      className="input"
+                      value={worldName}
+                      placeholder={t('campaign.world.namePlaceholder')}
+                      onChange={(event) => setWorldName(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="campaign-world-era">
+                      {t('campaign.world.era')}
+                    </label>
+                    <input
+                      id="campaign-world-era"
+                      className="input"
+                      value={worldEra}
+                      placeholder={t('campaign.world.eraPlaceholder')}
+                      onChange={(event) => setWorldEra(event.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {(
+                  [
+                    ['places', worldPlaces, setWorldPlaces, 'campaign.world.places', 'campaign.world.placesPlaceholder'],
+                    ['factions', worldFactions, setWorldFactions, 'campaign.world.factions', 'campaign.world.factionsPlaceholder'],
+                    ['rules', worldRules, setWorldRules, 'campaign.world.rules', 'campaign.world.rulesPlaceholder'],
+                    ['tone', worldTone, setWorldTone, 'campaign.world.tone', 'campaign.world.tonePlaceholder'],
+                    ['notes', worldNotes, setWorldNotes, 'campaign.world.notes', 'campaign.world.notesPlaceholder'],
+                  ] as const
+                ).map(([id, value, setValue, label, placeholder]) => (
+                  <div className="field" key={id}>
+                    <label className="field__label" htmlFor={`campaign-world-${id}`}>
+                      {t(label)}
+                    </label>
+                    <textarea
+                      id={`campaign-world-${id}`}
+                      className="input input--area"
+                      rows={2}
+                      value={value}
+                      placeholder={t(placeholder)}
+                      onChange={(event) => setValue(event.target.value)}
+                    />
+                  </div>
+                ))}
+              </>
+            ) : null}
           </div>
 
           <div className="field">

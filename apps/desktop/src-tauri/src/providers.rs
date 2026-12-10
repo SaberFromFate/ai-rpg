@@ -297,9 +297,44 @@ fn extract_inline_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
     (cleaned.trim().to_string(), calls)
 }
 
+/// First balanced JSON object in a string, ignoring braces inside quotes.
+fn first_json_object(text: &str) -> Option<Value> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, character) in text[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let slice = &text[start..start + offset + 1];
+                    return serde_json::from_str::<Value>(slice).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Hermes and Qwen templates sometimes put calls in the content as
 /// `<tool_call>{"name":…,"arguments":…}</tool_call>` instead of `tool_calls`.
 /// Extract them so such models are not silently played as narration-only.
+/// A truncated stream often leaves the block unclosed: the call is salvaged and
+/// the tag is removed from the prose either way.
 fn extract_text_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
     let mut cleaned = String::with_capacity(text.len());
     let mut calls: Vec<ToolCall> = Vec::new();
@@ -308,12 +343,10 @@ fn extract_text_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
     while let Some(start) = rest.find("<tool_call>") {
         cleaned.push_str(&rest[..start]);
         let after = &rest[start + "<tool_call>".len()..];
-        let Some(end) = after.find("</tool_call>") else {
-            cleaned.push_str(&rest[start..]);
-            rest = "";
-            break;
+        let (payload, consumed) = match after.find("</tool_call>") {
+            Some(end) => (after[..end].trim().to_string(), end + "</tool_call>".len()),
+            None => (after.trim().to_string(), after.len()),
         };
-        let payload = after[..end].trim();
         let payload = payload
             .trim_start_matches("```json")
             .trim_start_matches("```")
@@ -326,6 +359,8 @@ fn extract_text_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
             } else {
                 values.push(value);
             }
+        } else if let Some(value) = first_json_object(payload) {
+            values.push(value);
         } else {
             // Some templates put several calls, one JSON object per line.
             for line in payload.lines() {
@@ -339,9 +374,13 @@ fn extract_text_tool_calls(text: &str) -> (String, Vec<ToolCall>) {
                 calls.push(call);
             }
         }
-        rest = &after[end + "</tool_call>".len()..];
+        rest = &after[consumed..];
     }
     cleaned.push_str(rest);
+    // A stray tag without a payload must never reach the reader.
+    let cleaned = cleaned
+        .replace("<tool_call>", "")
+        .replace("</tool_call>", "");
     let (cleaned, inline) = extract_inline_tool_calls(&cleaned);
     calls.extend(inline);
     (cleaned.trim().to_string(), calls)
@@ -911,6 +950,25 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "choices.offer");
         assert!(calls[0].arguments.contains("\"A\""));
+    }
+
+    #[test]
+    fn salvages_an_unclosed_tool_call() {
+        // A local model can stop mid-call: the tag must never reach the prose.
+        let raw = "Ты ждёшь у стены.\n<tool_call>{\"name\":\"choices.offer\",\"arguments\":{\"options\":[{\"text\":\"Ждать\"}]}}";
+        let (text, calls) = extract_text_tool_calls(raw);
+        assert_eq!(text, "Ты ждёшь у стены.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "choices.offer");
+    }
+
+    #[test]
+    fn drops_a_truncated_tool_call_payload() {
+        let raw = "Ты ждёшь у стены.\n<tool_call>{\"name\":\"dice.roll\",\"argum";
+        let (text, calls) = extract_text_tool_calls(raw);
+        assert_eq!(text, "Ты ждёшь у стены.");
+        assert!(calls.is_empty());
+        assert!(!text.contains("tool_call"));
     }
 
     #[test]

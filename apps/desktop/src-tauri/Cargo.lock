@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "ai-rpg"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "chardetng",
  "encoding_rs",

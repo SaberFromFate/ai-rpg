@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { confirm } from '@tauri-apps/plugin-dialog'
 import { createTranslator } from '@airpg/ui'
 import { applyPreferences, loadPreferences, savePreferences, type Preferences, type Theme } from './app/preferences'
 import type { Screen, SettingsTab } from './app/types'
@@ -10,6 +9,7 @@ import { NewCampaignDialog } from './components/NewCampaignDialog'
 import { SideRail } from './components/SideRail'
 import { TitleBar } from './components/TitleBar'
 import { Toast } from './components/Toast'
+import { askConfirm } from './lib/confirm'
 import {
   deleteBook,
   deleteCampaign,
@@ -47,14 +47,6 @@ async function quitApp(): Promise<void> {
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable
-}
-
-async function askConfirm(message: string, title: string): Promise<boolean> {
-  try {
-    return await confirm(message, { title, kind: 'warning' })
-  } catch {
-    return window.confirm(message)
-  }
 }
 
 export function App() {
@@ -294,7 +286,8 @@ export function App() {
           setToast(t('toast.autoSaved'))
           break
         case 'rewind':
-          setToast(t('toast.rewind'))
+          if (screen === 'game') window.dispatchEvent(new CustomEvent('airpg:rewind'))
+          else setToast(t('toast.rewind'))
           break
         case 'proceed':
           if (screen === 'game') {
@@ -423,6 +416,8 @@ export function App() {
         if (isPlainKey(spec) && isTypingTarget(event.target) && !/^F\d{1,2}$/.test(event.code)) {
           continue
         }
+        // Rewind inside a text field would eat the editor's own undo/redo.
+        if (action === 'rewind' && isTypingTarget(event.target)) continue
         event.preventDefault()
         run()
         return
@@ -443,7 +438,7 @@ export function App() {
       )}
 
       {isMac || isMobile ? null : (
-        <MenuBar t={t} theme={preferences.theme} onAction={handleMenuAction} />
+        <MenuBar t={t} theme={preferences.theme} hotkeys={preferences.hotkeys} onAction={handleMenuAction} />
       )}
 
       <div className="app__body">

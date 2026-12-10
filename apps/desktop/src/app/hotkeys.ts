@@ -55,7 +55,7 @@ export const DEFAULT_HOTKEYS: HotkeyMap = {
   'book.import': 'KeyO',
   'theme.cycle': 'KeyT',
   fullscreen: 'F11',
-  rewind: 'F8',
+  rewind: 'Ctrl+Shift+KeyZ',
   proceed: 'Ctrl+Enter',
   'view.sidebar': 'KeyB',
   'game.focusInput': 'Slash',

@@ -8,6 +8,7 @@ import type {
   TurnResult,
 } from './chat'
 import { buildMessages, buildSystemPrompt } from './prompt'
+import { awardExperience, XP_AWARD } from './progression'
 import { reconcileState } from './reconcile'
 import { sanitizeNarration } from './sanitize'
 import { executeTool, selectTools, toolMessages, toolSpecs } from './tools'
@@ -44,8 +45,8 @@ function similarity(a: string, b: string): number {
  * Tool rounds often end with the model re-writing the scene it just wrote —
  * Qwen4 can produce three near-identical drafts while calling
  * dice.roll → character.update → choices.offer. A near-duplicate replaces the
- * previous text; genuinely new paragraphs are appended; short meta lines are
- * ignored.
+ * previous text; genuinely new paragraphs are appended; paraphrases of an
+ * existing paragraph are dropped instead of repeated.
  */
 function mergeNarration(previous: string, incoming: string): string {
   const before = previous.trim()
@@ -56,11 +57,14 @@ function mergeNarration(previous: string, incoming: string): string {
   if (before.startsWith(after)) return before
   if (similarity(before, after) >= 0.35) return after
 
-  const paragraphs = before.split(/\n{2,}/)
-  const seen = new Set(paragraphs.map(normalizeParagraph))
-  const additions = after
-    .split(/\n{2,}/)
-    .filter((paragraph) => paragraph.trim() && !seen.has(normalizeParagraph(paragraph)))
+  const beforeParagraphs = before.split(/\n{2,}/).filter((paragraph) => paragraph.trim())
+  const afterParagraphs = after.split(/\n{2,}/).filter((paragraph) => paragraph.trim())
+
+  const seen = new Set(beforeParagraphs.map(normalizeParagraph))
+  const additions = afterParagraphs.filter((paragraph) => {
+    if (seen.has(normalizeParagraph(paragraph))) return false
+    return !beforeParagraphs.some((entry) => similarity(entry, paragraph) >= 0.5)
+  })
   return additions.length > 0 ? `${before}\n\n${additions.join('\n\n')}` : before
 }
 
@@ -200,6 +204,9 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   }
 
   state.turn += 1
+  // Living through a scene is worth experience; checks, quests and kills add
+  // their own awards inside the tools.
+  awardExperience(state, XP_AWARD.turn)
 
   const narrationText = sanitizeNarration(narration)
   const warningsSeed: string[] = []

@@ -22,6 +22,19 @@ export interface CharacterBio {
   notes?: string
 }
 
+/** Standard attributes every character sheet starts with, in display order. */
+export const DEFAULT_STATS: ReadonlyArray<string> = [
+  'Сила',
+  'Ловкость',
+  'Воля',
+  'Интеллект',
+  'Мудрость',
+  'Харизма',
+]
+
+/** Hard ceiling for the player and the party. */
+export const MAX_LEVEL = 40
+
 export interface CharacterState {
   name: string
   /** Free-form summary kept for old saves and short labels. */
@@ -29,6 +42,10 @@ export interface CharacterState {
   /** Structured biography: gender, race, class, personality, goals. */
   profile?: CharacterBio
   level: number
+  /** Experience earned inside the current level. */
+  xp: number
+  /** Unspent attribute points: +2 per level. */
+  statPoints: number
   hp: number
   maxHp: number
   /** Attribute values, D&D-style 3–18. The check modifier is derived from them. */
@@ -49,6 +66,8 @@ export interface Fact {
 
 export interface NpcState {
   name: string
+  /** Names the NPC was known by earlier; the model renames instead of duplicating. */
+  aliases?: string[]
   /** Who they are to the player: "трактирщик", "капитан стражи". */
   role?: string
   /** −2 hostile … 0 neutral … +2 allied. */
@@ -59,6 +78,10 @@ export interface NpcState {
   profile?: CharacterBio
   /** Stats matter for saving throws and are shown only while in the party. */
   level?: number
+  /** Experience inside the current level, mirroring the player's XP. */
+  xp?: number
+  /** Unspent attribute points, distributed by the model. */
+  statPoints?: number
   hp?: number
   maxHp?: number
   stats?: Record<string, number>
@@ -88,6 +111,27 @@ export interface WorldClock {
 
 export type FlagValue = string | number | boolean
 
+/**
+ * Structured world description. It is canon for the narrator and can be
+ * rewritten by the model when the story changes the world for good.
+ */
+export interface WorldInfo {
+  /** World, region or city name. */
+  name?: string
+  /** Era, technology level, everyday life. */
+  era?: string
+  /** Key places and geography. */
+  places?: string
+  /** Powers, factions, rulers, guilds. */
+  factions?: string
+  /** What is possible and impossible here: magic, gods, laws, taboos. */
+  rules?: string
+  /** Genre, mood and style of the world. */
+  tone?: string
+  /** Anything else the narrator must keep in mind. */
+  notes?: string
+}
+
 export interface GameState {
   turn: number
   character: CharacterState
@@ -95,6 +139,8 @@ export interface GameState {
   facts: Fact[]
   journal: string[]
   location: string
+  /** Optional structured world description; empty for old saves. */
+  world?: WorldInfo
   npcs: NpcState[]
   quests: QuestState[]
   flags: Record<string, FlagValue>
@@ -128,14 +174,18 @@ export interface ToolCall {
 export const DEFAULT_CLOCK: WorldClock = { day: 1, minute: 8 * 60 }
 
 export function createInitialState(overrides: Partial<GameState> = {}): GameState {
+  const stats: Record<string, number> = {}
+  for (const name of DEFAULT_STATS) stats[name] = name === 'Ловкость' ? 12 : 10
   return {
     turn: 0,
     character: {
       name: 'Странник',
       level: 1,
+      xp: 0,
+      statPoints: 0,
       hp: 12,
       maxHp: 12,
-      stats: { Сила: 10, Ловкость: 12, Воля: 12, Харизма: 10 },
+      stats,
     },
     inventory: [],
     facts: [],
@@ -164,11 +214,13 @@ export function cloneState(state: GameState): GameState {
           }
         : {}),
     },
+    ...(state.world ? { world: { ...state.world } } : {}),
     inventory: state.inventory.map((item) => ({ ...item, tags: item.tags ? [...item.tags] : undefined })),
     facts: state.facts.map((fact) => ({ ...fact })),
     journal: [...state.journal],
     npcs: state.npcs.map((npc) => ({
       ...npc,
+      ...(npc.aliases ? { aliases: [...npc.aliases] } : {}),
       ...(npc.stats ? { stats: { ...npc.stats } } : {}),
       ...(npc.profile
         ? { profile: { ...npc.profile, traits: npc.profile.traits ? [...npc.profile.traits] : undefined } }
@@ -207,6 +259,54 @@ function normalizeStats(value: unknown): Record<string, number> | undefined {
   return Object.keys(result).length > 0 ? result : undefined
 }
 
+/** Relationship labels are shown as badges: always start with a capital letter. */
+export function capitalizeLabel(value: string | undefined): string | undefined {
+  const text = value?.trim()
+  if (!text) return undefined
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
+const WORLD_FIELDS = ['name', 'era', 'places', 'factions', 'rules', 'tone', 'notes'] as const
+
+export function normalizeWorld(value: unknown): WorldInfo | undefined {
+  const record = asRecord(value)
+  const world: WorldInfo = {}
+  for (const key of WORLD_FIELDS) {
+    const entry = trimmed(record[key])
+    if (entry) world[key] = entry
+  }
+  return Object.keys(world).length > 0 ? world : undefined
+}
+
+function hashName(name: string): number {
+  let hash = 0
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) % 1000
+  return hash
+}
+
+/**
+ * A companion without a sheet still needs visible stats: the party panel shows
+ * HP and attributes, and saving throws read them. Values are deterministic, so
+ * the same NPC keeps the same sheet across turns.
+ */
+export function ensureNpcStats(npc: NpcState): void {
+  npc.level = Math.max(1, Math.min(MAX_LEVEL, Math.round(npc.level ?? 1)))
+  npc.xp = Math.max(0, Math.round(npc.xp ?? 0))
+  if (!npc.stats || Object.keys(npc.stats).length === 0) {
+    const seed = hashName(npc.name)
+    const stats: Record<string, number> = {}
+    DEFAULT_STATS.forEach((name, index) => {
+      stats[name] = 9 + ((seed >> index) % 3)
+    })
+    npc.stats = stats
+  }
+  if (npc.maxHp === undefined || npc.maxHp <= 0) {
+    npc.maxHp = 8 + npc.level * 4
+  }
+  if (npc.hp === undefined) npc.hp = npc.maxHp
+  npc.hp = Math.max(0, Math.min(npc.maxHp, Math.round(npc.hp)))
+}
+
 /** Fills a structured biography, dropping empty fields so old saves stay small. */
 export function normalizeBio(value: unknown): CharacterBio | undefined {
   const record = asRecord(value)
@@ -228,6 +328,60 @@ export function normalizeBio(value: unknown): CharacterBio | undefined {
   }
   const hasValue = Object.values(bio).some((entry) => entry !== undefined)
   return hasValue ? bio : undefined
+}
+
+/** Case- and punctuation-insensitive key for matching a person across turns. */
+export function npcKey(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[«»"'`]/g, '')
+    .replace(/ё/g, 'е')
+    .replace(/\s+/g, ' ')
+}
+
+export function sameNpcName(npc: NpcState, name: string): boolean {
+  const key = npcKey(name)
+  if (!key) return false
+  if (npcKey(npc.name) === key) return true
+  return (npc.aliases ?? []).some((alias) => npcKey(alias) === key)
+}
+
+/** Folds a duplicate card into the original one, keeping the richer values. */
+export function mergeNpc(target: NpcState, source: NpcState): NpcState {
+  const aliases = [...(target.aliases ?? []), ...(source.aliases ?? [])]
+  if (npcKey(source.name) !== npcKey(target.name)) aliases.push(source.name)
+  const uniqueAliases = aliases
+    .filter((alias) => npcKey(alias) !== npcKey(target.name))
+    .filter((alias, index, all) => all.findIndex((entry) => npcKey(entry) === npcKey(alias)) === index)
+    .slice(0, 8)
+
+  target.aliases = uniqueAliases.length > 0 ? uniqueAliases : undefined
+  target.role = target.role || source.role
+  target.relationship = target.relationship || source.relationship
+  target.notes = [target.notes, source.notes]
+    .filter((note): note is string => Boolean(note?.trim()))
+    .filter((note, index, all) => all.findIndex((entry) => entry === note) === index)
+    .join('\n') || undefined
+
+  if (source.profile) {
+    const merged: CharacterBio = { ...(source.profile), ...(target.profile ?? {}) }
+    for (const [key, value] of Object.entries(source.profile) as Array<[keyof CharacterBio, unknown]>) {
+      if (merged[key] === undefined && value !== undefined) (merged as Record<string, unknown>)[key] = value
+    }
+    target.profile = merged
+  }
+  if (source.stats) target.stats = { ...source.stats, ...(target.stats ?? {}) }
+  target.level = Math.max(target.level ?? 1, source.level ?? 1)
+  target.xp = Math.max(target.xp ?? 0, source.xp ?? 0)
+  if ((source.statPoints ?? 0) > 0) target.statPoints = (target.statPoints ?? 0) + (source.statPoints ?? 0)
+  if (source.maxHp !== undefined) target.maxHp = Math.max(target.maxHp ?? 0, source.maxHp)
+  if (source.hp !== undefined) target.hp = Math.max(target.hp ?? 0, source.hp)
+  target.party = target.party || source.party
+  target.alive = target.alive || source.alive
+  target.updatedTurn = Math.max(target.updatedTurn, source.updatedTurn)
+  if (!target.alive) target.party = false
+  return target
 }
 
 /**
@@ -263,10 +417,11 @@ export function normalizeState(value: unknown): GameState {
     return [{ text: content, kind: validKind, turn: typeof entry.turn === 'number' ? entry.turn : 0 }]
   })
 
-  const npcs = asArray(record.npcs).flatMap((item) => {
+  const npcs: NpcState[] = []
+  for (const item of asArray(record.npcs)) {
     const entry = asRecord(item)
     const name = text(entry.name).trim()
-    if (!name) return []
+    if (!name) continue
     const attitude = typeof entry.attitude === 'number' && Number.isFinite(entry.attitude) ? entry.attitude : 0
     const stats = normalizeStats(entry.stats)
     const maxHp =
@@ -275,24 +430,47 @@ export function normalizeState(value: unknown): GameState {
       typeof entry.hp === 'number'
         ? Math.max(0, Math.min(maxHp ?? Math.max(1, Math.floor(entry.hp)), Math.floor(entry.hp)))
         : undefined
-    return [
-      {
-        name,
-        ...(text(entry.role).trim() ? { role: text(entry.role).trim() } : {}),
-        attitude: Math.max(-2, Math.min(2, Math.round(attitude))),
-        ...(trimmed(entry.relationship) ? { relationship: trimmed(entry.relationship) } : {}),
-        ...(normalizeBio(entry.profile) ? { profile: normalizeBio(entry.profile) } : {}),
-        ...(typeof entry.level === 'number' && entry.level >= 1 ? { level: Math.floor(entry.level) } : {}),
-        ...(hp !== undefined ? { hp } : {}),
-        ...(maxHp !== undefined ? { maxHp } : {}),
-        ...(stats ? { stats } : {}),
-        party: entry.party === true,
-        alive: entry.alive !== false,
-        ...(text(entry.notes).trim() ? { notes: text(entry.notes).trim() } : {}),
-        updatedTurn: typeof entry.updatedTurn === 'number' ? entry.updatedTurn : 0,
-      },
-    ]
-  })
+    const aliases = asArray(entry.aliases)
+      .filter((alias): alias is string => typeof alias === 'string' && alias.trim().length > 0)
+      .map((alias) => alias.trim())
+      .filter((alias) => alias.toLowerCase() !== name.toLowerCase())
+      .slice(0, 8)
+    const npc: NpcState = {
+      name,
+      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(text(entry.role).trim() ? { role: text(entry.role).trim() } : {}),
+      attitude: Math.max(-2, Math.min(2, Math.round(attitude))),
+      ...(capitalizeLabel(trimmed(entry.relationship))
+        ? { relationship: capitalizeLabel(trimmed(entry.relationship)) }
+        : {}),
+      ...(normalizeBio(entry.profile) ? { profile: normalizeBio(entry.profile) } : {}),
+      ...(typeof entry.level === 'number' && entry.level >= 1 ? { level: Math.floor(entry.level) } : {}),
+      ...(typeof entry.xp === 'number' && entry.xp >= 0 ? { xp: Math.floor(entry.xp) } : {}),
+      ...(typeof entry.statPoints === 'number' && entry.statPoints > 0
+        ? { statPoints: Math.floor(entry.statPoints) }
+        : {}),
+      ...(hp !== undefined ? { hp } : {}),
+      ...(maxHp !== undefined ? { maxHp } : {}),
+      ...(stats ? { stats } : {}),
+      party: entry.party === true,
+      alive: entry.alive !== false,
+      ...(text(entry.notes).trim() ? { notes: text(entry.notes).trim() } : {}),
+      updatedTurn: typeof entry.updatedTurn === 'number' ? entry.updatedTurn : 0,
+    }
+    // Old saves could contain the same person twice (a name learned later was
+    // stored as a new card). Fold such duplicates into the first card.
+    const twin = npcs.find((existing) => sameNpcName(existing, npc.name))
+    if (twin) {
+      mergeNpc(twin, npc)
+      continue
+    }
+    npcs.push(npc)
+  }
+
+  // Companions must always have a visible sheet: HP, attributes and level.
+  for (const npc of npcs) {
+    if (npc.party && npc.alive !== false) ensureNpcStats(npc)
+  }
 
   const quests = asArray(record.quests).flatMap((item) => {
     const entry = asRecord(item)
@@ -338,6 +516,11 @@ export function normalizeState(value: unknown): GameState {
       ...(bio ? { bio } : {}),
       ...(profile ? { profile } : {}),
       level: typeof character.level === 'number' && character.level >= 1 ? Math.floor(character.level) : 1,
+      xp: typeof character.xp === 'number' && character.xp >= 0 ? Math.floor(character.xp) : 0,
+      statPoints:
+        typeof character.statPoints === 'number' && character.statPoints > 0
+          ? Math.floor(character.statPoints)
+          : 0,
       hp,
       maxHp,
       stats,
@@ -346,6 +529,7 @@ export function normalizeState(value: unknown): GameState {
     facts,
     journal: asArray(record.journal).filter((entry): entry is string => typeof entry === 'string'),
     location: text(record.location, initial.location) || initial.location,
+    ...(normalizeWorld(record.world) ? { world: normalizeWorld(record.world) } : {}),
     npcs,
     quests,
     flags,

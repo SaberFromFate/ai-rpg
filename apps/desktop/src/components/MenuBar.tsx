@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { MessageKey, Translate } from '@airpg/ui'
+import { formatHotkey, type HotkeyAction, type HotkeyMap } from '../app/hotkeys'
 import type { Theme } from '../app/preferences'
 
 export type MenuAction = string
@@ -80,10 +81,22 @@ function buildMenus(theme: Theme, isDev: boolean): MenuDefinition[] {
 interface MenuBarProps {
   t: Translate
   theme: Theme
+  /** The menu must show the same keys the hotkey settings do. */
+  hotkeys: HotkeyMap
   onAction: (action: MenuAction) => void
 }
 
-export function MenuBar({ t, theme, onAction }: MenuBarProps) {
+/** Menu ids that have a configurable hotkey. */
+const MENU_HOTKEYS: Partial<Record<MenuAction, HotkeyAction>> = {
+  new_campaign: 'new.campaign',
+  import_book: 'book.import',
+  rewind: 'rewind',
+  proceed: 'proceed',
+  quit: 'quit',
+  fullscreen: 'fullscreen',
+}
+
+export function MenuBar({ t, theme, hotkeys, onAction }: MenuBarProps) {
   const [open, setOpen] = useState<string | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const isDev = import.meta.env.DEV
@@ -150,7 +163,11 @@ export function MenuBar({ t, theme, onAction }: MenuBarProps) {
                         {entry.checked ? '✓' : ''}
                       </span>
                       <span className="menubar__text">{t(entry.labelKey)}</span>
-                      {entry.accelerator ? <span className="menubar__accel">{entry.accelerator}</span> : null}
+                      {(() => {
+                        const action = MENU_HOTKEYS[entry.id]
+                        const label = action && hotkeys[action] ? formatHotkey(hotkeys[action]) : entry.accelerator
+                        return label ? <span className="menubar__accel">{label}</span> : null
+                      })()}
                     </button>
                   ),
                 )}
