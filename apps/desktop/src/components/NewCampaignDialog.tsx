@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { MessageKey, Translate } from '@airpg/ui'
 import { Button } from '@airpg/ui'
-import { createInitialState, DEFAULT_MODULES, type CharacterBio, type Choice, type GameState, type ToolModules, type WorldInfo } from '@airpg/core'
+import { createInitialState, DEFAULT_MODULES, normalizeState, type CharacterBio, type Choice, type GameState, type ToolModules, type WorldInfo } from '@airpg/core'
 import { activeProvider } from '../lib/engine'
 import { loadProviders, type ProviderSettings } from '../lib/providers'
 import { extractBookProfile, generateCharacter, generateOpening, generateWorld } from '../lib/bookProfile'
@@ -62,7 +62,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
   const [traits, setTraits] = useState('')
   const [level, setLevel] = useState(1)
   const [hp, setHp] = useState(12)
-  const [maxHp, setMaxHp] = useState(12)
+  const [maxHp, setMaxHp] = useState(() => createInitialState().character.maxHp)
   const [statRows, setStatRows] = useState<Array<{ name: string; value: number }>>(() =>
     Object.entries(createInitialState().character.stats).map(([name, value]) => ({ name, value })),
   )
@@ -448,7 +448,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
       const baseCharacter = createInitialState().character
       const finalMaxHp = editorOpen ? clamp(maxHp, 1, 999) : baseCharacter.maxHp
       const finalHp = editorOpen ? clamp(hp, 0, finalMaxHp) : baseCharacter.hp
-      const state: GameState = createInitialState({
+      const state: GameState = normalizeState(createInitialState({
         location: mode === 'book' && book ? book.title : locale === 'ru' ? 'Неизвестное место' : 'Unknown place',
         ...(worldInfo() ? { world: worldInfo() } : {}),
         character: {
@@ -462,7 +462,7 @@ export function NewCampaignDialog({ t, locale, books, initialBookId, onClose, on
           stats: editorOpen ? statsRecord() : baseCharacter.stats,
         },
         inventory: editorOpen ? startingInventory() : [],
-      })
+      }))
       const choices: Choice[] = STARTING_CHOICES[locale].map((text) => ({ text }))
       const campaign = await createCampaign({
         title: finalTitle,

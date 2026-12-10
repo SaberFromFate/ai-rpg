@@ -5,14 +5,35 @@ import { DEFAULT_MODULES, type GameState } from './types'
 
 const RECONCILE_PROMPT = [
   'Ты — аудитор состояния игры. На входе текст только что отыгранной сцены и состояние после неё.',
-  'Выпиши ТОЛЬКО изменения, которые прямо следуют из текста, но ещё не отражены в состоянии:',
-  '- персонаж получил или потерял предмет → inventory.add / inventory.remove;',
+  'Выпиши ТОЛЬКО изменения, которые прямо следуют из текста, но ещё не отражены в состоянии. Проверяй каждую строку:',
+  '- персонаж получил, потерял или вернул предмет → inventory.add / inventory.remove (включая возврат отобранных вещей);',
   '- получил ранение, лечение или потратил силы → character.update;',
-  '- стало известно важное имя, обещание или тайна → facts.remember.',
-  'Если текст не требует изменений — не вызывай ничего. Не пиши прозу, не вызывай dice.roll, world.move и choices.offer.',
+  '- спутник пошёл/поехал/ночует/сражается вместе → party.set inParty=true; расстались → false;',
+  '- задание выполнено или провалено → quest.log status="done"/"failed";',
+  '- изменились родство или близость → npc.relationship;',
+  '- раскрылось имя, роль или досье персонажа → npc.update (previousName/aliases для того же человека);',
+  '- отдых, сон или лечение в сцене → rest.take;',
+  '- важное имя, обещание или тайна → facts.remember;',
+  '- необратимое изменение мира → world.flag или world.update.',
+  'Если текст не требует изменений — не вызывай ничего. Не пиши прозу, не вызывай dice.roll, npc.check, world.move и choices.offer.',
 ].join('\n')
 
-const REPAIR_TOOLS = new Set(['inventory.add', 'inventory.remove', 'character.update', 'facts.remember'])
+const REPAIR_TOOLS = new Set([
+  'inventory.add',
+  'inventory.remove',
+  'character.update',
+  'facts.remember',
+  'journal.add',
+  'npc.update',
+  'npc.rename',
+  'npc.relationship',
+  'party.set',
+  'quest.log',
+  'world.flag',
+  'world.update',
+  'world.advance_time',
+  'rest.take',
+])
 
 export interface ReconcileOptions {
   client: ChatClient
@@ -58,7 +79,7 @@ export async function reconcileState(options: ReconcileOptions): Promise<ToolInv
   if (response.toolCalls.length === 0) return []
 
   const context: ToolContext = { state: options.state, rng: () => 0.5, choices: [] }
-  const limit = options.maxCalls ?? 4
+  const limit = options.maxCalls ?? 8
   const invocations: ToolInvocation[] = []
 
   for (const call of response.toolCalls) {

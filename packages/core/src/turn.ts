@@ -216,13 +216,17 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
     try {
       const applied = new Set(invocations.map((invocation) => `${invocation.name}|${invocation.arguments}`))
       const usedTools = new Set(invocations.filter((invocation) => invocation.ok).map((invocation) => invocation.name))
+      const skipTools = new Set<string>()
+      // Damage/healing and rest must not be applied twice if the narrator
+      // already called the same tool with slightly different numbers.
+      if (usedTools.has('character.update')) skipTools.add('character.update')
+      if (usedTools.has('rest.take')) skipTools.add('rest.take')
       const repairs = await reconcileState({
         client: options.client,
         state,
         narration: narrationText,
         skip: applied,
-        // Damage already applied this turn must not be applied twice.
-        skipTools: usedTools.has('character.update') ? new Set(['character.update']) : new Set(),
+        skipTools,
       })
       if (repairs.length > 0) invocations.push(...repairs)
     } catch (error) {

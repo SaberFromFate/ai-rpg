@@ -35,6 +35,21 @@ export const DEFAULT_STATS: ReadonlyArray<string> = [
 /** Hard ceiling for the player and the party. */
 export const MAX_LEVEL = 40
 
+/** Every attribute starts at this value; the starting pool is attributes × 15. */
+export const STAT_BASE_PER_ATTRIBUTE = 15
+/** Free attribute points granted by one level. */
+export const STAT_POINTS_PER_LEVEL = 2
+/** Max HP added by one level. */
+export const HP_PER_LEVEL = 4
+/** Max HP of a level-1 character. */
+export const BASE_MAX_HP = 15
+
+/** Total attribute budget at a level: attributes × 15, plus 2 per level. */
+export function statPoolForLevel(level: number): number {
+  const safe = Math.max(1, Math.min(MAX_LEVEL, Math.round(level)))
+  return DEFAULT_STATS.length * STAT_BASE_PER_ATTRIBUTE + (safe - 1) * STAT_POINTS_PER_LEVEL
+}
+
 export interface CharacterState {
   name: string
   /** Free-form summary kept for old saves and short labels. */
@@ -175,7 +190,7 @@ export const DEFAULT_CLOCK: WorldClock = { day: 1, minute: 8 * 60 }
 
 export function createInitialState(overrides: Partial<GameState> = {}): GameState {
   const stats: Record<string, number> = {}
-  for (const name of DEFAULT_STATS) stats[name] = name === 'Ловкость' ? 12 : 10
+  for (const name of DEFAULT_STATS) stats[name] = STAT_BASE_PER_ATTRIBUTE
   return {
     turn: 0,
     character: {
@@ -183,8 +198,8 @@ export function createInitialState(overrides: Partial<GameState> = {}): GameStat
       level: 1,
       xp: 0,
       statPoints: 0,
-      hp: 12,
-      maxHp: 12,
+      hp: BASE_MAX_HP,
+      maxHp: BASE_MAX_HP,
       stats,
     },
     inventory: [],
@@ -278,12 +293,6 @@ export function normalizeWorld(value: unknown): WorldInfo | undefined {
   return Object.keys(world).length > 0 ? world : undefined
 }
 
-function hashName(name: string): number {
-  let hash = 0
-  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) % 1000
-  return hash
-}
-
 /**
  * A companion without a sheet still needs visible stats: the party panel shows
  * HP and attributes, and saving throws read them. Values are deterministic, so
@@ -293,15 +302,20 @@ export function ensureNpcStats(npc: NpcState): void {
   npc.level = Math.max(1, Math.min(MAX_LEVEL, Math.round(npc.level ?? 1)))
   npc.xp = Math.max(0, Math.round(npc.xp ?? 0))
   if (!npc.stats || Object.keys(npc.stats).length === 0) {
-    const seed = hashName(npc.name)
+    // Every companion starts on the same attribute budget as the player.
     const stats: Record<string, number> = {}
-    DEFAULT_STATS.forEach((name, index) => {
-      stats[name] = 9 + ((seed >> index) % 3)
+    DEFAULT_STATS.forEach((name) => {
+      stats[name] = STAT_BASE_PER_ATTRIBUTE
     })
     npc.stats = stats
+  } else {
+    // Old saves may predate Intelligence/Wisdom or a full six-stat sheet.
+    for (const name of DEFAULT_STATS) {
+      if (npc.stats[name] === undefined) npc.stats[name] = STAT_BASE_PER_ATTRIBUTE
+    }
   }
   if (npc.maxHp === undefined || npc.maxHp <= 0) {
-    npc.maxHp = 8 + npc.level * 4
+    npc.maxHp = BASE_MAX_HP + (npc.level - 1) * HP_PER_LEVEL
   }
   if (npc.hp === undefined) npc.hp = npc.maxHp
   npc.hp = Math.max(0, Math.min(npc.maxHp, Math.round(npc.hp)))
@@ -398,6 +412,20 @@ export function normalizeState(value: unknown): GameState {
   for (const [name, raw] of Object.entries(asRecord(character.stats))) {
     if (typeof raw === 'number' && Number.isFinite(raw)) stats[name] = raw
   }
+  const level =
+    typeof character.level === 'number' && character.level >= 1
+      ? Math.min(MAX_LEVEL, Math.floor(character.level))
+      : 1
+  let statPoints =
+    typeof character.statPoints === 'number' && character.statPoints > 0
+      ? Math.floor(character.statPoints)
+      : 0
+  // The attribute pool is part of the character sheet: attributes × 15 from
+  // level 1, plus 2 points per level. Old saves that started below the budget
+  // receive the missing points to spend instead of silently staying weaker.
+  const spent = Object.values(stats).reduce((sum, value) => sum + value, 0)
+  const budget = statPoolForLevel(level)
+  if (spent + statPoints < budget) statPoints += budget - spent - statPoints
 
   const inventory = asArray(record.inventory).flatMap((item) => {
     const entry = asRecord(item)
@@ -467,6 +495,52 @@ export function normalizeState(value: unknown): GameState {
     npcs.push(npc)
   }
 
+  // A party member whose name was learned later often exists as two cards.
+  // Fold same-race, same-role companions, but never two acquaintances: guards
+  // and bandits can look alike and still be different people.
+  const folded: NpcState[] = []
+  for (const npc of npcs) {
+    if (npc.party && npc.alive !== false) {
+      const race = npc.profile?.race?.trim().toLowerCase()
+      const role = (npc.role ?? npc.profile?.className ?? '').trim().toLowerCase()
+      const twin =
+        (race && role
+          ? folded.find((entry) => {
+              if (!entry.party || entry.alive === false) return false
+              const otherRace = entry.profile?.race?.trim().toLowerCase()
+              const otherRole = (entry.role ?? entry.profile?.className ?? '').trim().toLowerCase()
+              return (
+                otherRace === race &&
+                Boolean(otherRole) &&
+                (otherRole.includes(role) || role.includes(otherRole))
+              )
+            })
+          : undefined) ??
+        // A note like “она раскрыла имя — Шани” is direct evidence that the
+        // two party cards are one person even when one sheet has no race yet.
+        folded.find((entry) => {
+          if (!entry.party || entry.alive === false) return false
+          const notes = npcKey(entry.notes ?? '')
+          const otherNotes = npcKey(npc.notes ?? '')
+          return notes.includes(npcKey(npc.name)) || otherNotes.includes(npcKey(entry.name))
+        })
+      if (twin) {
+        // If the older card says “her name is Шани”, the newer name wins and
+        // the old name becomes an alias.
+        const learned = npcKey(twin.notes ?? '').includes(npcKey(npc.name))
+        if (learned) {
+          mergeNpc(npc, twin)
+          folded[folded.indexOf(twin)] = npc
+        } else {
+          mergeNpc(twin, npc)
+        }
+        continue
+      }
+    }
+    folded.push(npc)
+  }
+  npcs.splice(0, npcs.length, ...folded)
+
   // Companions must always have a visible sheet: HP, attributes and level.
   for (const npc of npcs) {
     if (npc.party && npc.alive !== false) ensureNpcStats(npc)
@@ -500,12 +574,17 @@ export function normalizeState(value: unknown): GameState {
       ? Math.floor(clockRecord.minute)
       : DEFAULT_CLOCK.minute
 
-  const maxHp =
+  const previousMaxHp =
     typeof character.maxHp === 'number' && character.maxHp > 0
       ? Math.floor(character.maxHp)
-      : initial.character.maxHp
-  const hp =
-    typeof character.hp === 'number' ? Math.max(0, Math.min(maxHp, Math.floor(character.hp))) : initial.character.hp
+      : BASE_MAX_HP
+  const baselineMaxHp = BASE_MAX_HP + (level - 1) * HP_PER_LEVEL
+  const maxHp = Math.max(previousMaxHp, baselineMaxHp)
+  const previousHp =
+    typeof character.hp === 'number' ? Math.max(0, Math.min(previousMaxHp, Math.floor(character.hp))) : previousMaxHp
+  // A character who was at full health stays at full health when the level
+  // raises the maximum.
+  const hp = previousHp >= previousMaxHp ? maxHp : Math.max(0, Math.min(maxHp, previousHp))
   const bio = text(character.bio).trim()
   const profile = normalizeBio(character.profile)
 
@@ -515,12 +594,9 @@ export function normalizeState(value: unknown): GameState {
       name: text(character.name, initial.character.name) || initial.character.name,
       ...(bio ? { bio } : {}),
       ...(profile ? { profile } : {}),
-      level: typeof character.level === 'number' && character.level >= 1 ? Math.floor(character.level) : 1,
+      level,
       xp: typeof character.xp === 'number' && character.xp >= 0 ? Math.floor(character.xp) : 0,
-      statPoints:
-        typeof character.statPoints === 'number' && character.statPoints > 0
-          ? Math.floor(character.statPoints)
-          : 0,
+      statPoints,
       hp,
       maxHp,
       stats,

@@ -2,10 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Icon, Panel, StatBar, type MessageKey, type Translate } from '@airpg/ui'
 import {
   DEFAULT_MODULES,
-  cloneState,
-  mergeNpc,
   normalizeModules,
   normalizeState,
+  sanitizeNarration,
   xpToNext,
   type CharacterBio,
   type Choice,
@@ -24,6 +23,7 @@ import {
   bookScene,
   campaignDetail,
   deleteLastTurn,
+  restartCampaign,
   rewindCampaign,
   saveCampaign,
   setCampaignOpening,
@@ -200,6 +200,14 @@ function formatClock(day: number, minute: number): string {
   return `${day}·${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
 }
 
+/** Old saves may still contain protocol noise from earlier versions. */
+function cleanTurns(turns: TurnRecord[]): TurnRecord[] {
+  return turns.map((turn) => {
+    const narration = sanitizeNarration(turn.narration)
+    return narration === turn.narration ? turn : { ...turn, narration }
+  })
+}
+
 function attitudeLabel(attitude: number, t: Translate): { text: string; tone: string } {
   if (attitude >= 2) return { text: t('world.attitude.ally'), tone: 'is-good' }
   if (attitude === 1) return { text: t('world.attitude.friendly'), tone: 'is-good' }
@@ -253,15 +261,10 @@ function NpcCard({
   npc,
   t,
   showStats,
-  twinName,
-  onMerge,
 }: {
   npc: NpcState
   t: Translate
   showStats: boolean
-  /** Another card that looks like the same person under a different name. */
-  twinName?: string
-  onMerge?: (otherName: string) => void
 }) {
   const [open, setOpen] = useState(false)
   const attitude = attitudeLabel(npc.attitude, t)
@@ -319,12 +322,6 @@ function NpcCard({
         </div>
       ) : null}
 
-      {twinName && onMerge ? (
-        <button type="button" className="link-btn world-list__merge" onClick={() => onMerge(twinName)}>
-          {t('sidebar.mergeTwin', { name: twinName })}
-        </button>
-      ) : null}
-
       {open ? (
         <div className="world-list__body">
           {npc.role ? <span className="world-list__role">{npc.role}</span> : null}
@@ -344,42 +341,16 @@ function NpcList({
   npcs,
   t,
   showStats = false,
-  all,
-  onMerge,
 }: {
   npcs: NpcState[]
   t: Translate
   showStats?: boolean
-  /** Every known NPC, used to spot two cards for the same person. */
-  all?: NpcState[]
-  onMerge?: (keep: string, other: string) => void
 }) {
-  const raceKey = (npc: NpcState): string => npc.profile?.race?.trim().toLowerCase() ?? ''
   return (
     <ul className="world-list">
-      {npcs.map((npc, index) => {
-        const race = raceKey(npc)
-        const twin =
-          race && all
-            ? all.find(
-                (entry) =>
-                  entry !== npc &&
-                  entry.alive !== false &&
-                  raceKey(entry) === race &&
-                  entry.name.trim().toLowerCase() !== npc.name.trim().toLowerCase(),
-              )
-            : undefined
-        return (
-          <NpcCard
-            key={`${npc.name}-${index}`}
-            npc={npc}
-            t={t}
-            showStats={showStats}
-            twinName={twin?.name}
-            onMerge={onMerge ? (other) => onMerge(npc.name, other) : undefined}
-          />
-        )
-      })}
+      {npcs.map((npc, index) => (
+        <NpcCard key={`${npc.name}-${index}`} npc={npc} t={t} showStats={showStats} />
+      ))}
     </ul>
   )
 }
@@ -459,13 +430,16 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   )
   const [temperature, setTemperature] = useState(0.9)
   const [rewindBusy, setRewindBusy] = useState(false)
+  const [regenerateBusy, setRegenerateBusy] = useState(false)
   const [highlight, setHighlight] = useState<number | null>(null)
-  const [restBusy, setRestBusy] = useState(false)
   const [scene, setScene] = useState<BookScene | null>(null)
   const [profile, setProfile] = useState<BookProfile | null>(null)
   const [bookExcerpt, setBookExcerpt] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(
     () => !autoHideSidebar || (typeof window !== 'undefined' && window.innerWidth > 900),
+  )
+  const [chaptersOpen, setChaptersOpen] = useState(
+    () => window.localStorage.getItem('airpg.game.chapters') !== '0',
   )
   const [modulesOpen, setModulesOpen] = useState(true)
   const [cancelling, setCancelling] = useState(false)
@@ -495,7 +469,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         setState(normalizeState(value.state))
         setModules(normalizeModules(value.campaign.modules))
         setChoices(value.choices)
-        setTurns(value.turns)
+        setTurns(cleanTurns(value.turns))
         setReasoning(value.campaign.reasoning !== false)
         if (value.campaign.providerId) setProviderId(value.campaign.providerId)
       })
@@ -605,6 +579,13 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     [provider],
   )
 
+  const toggleChapters = useCallback(() => {
+    setChaptersOpen((value) => {
+      window.localStorage.setItem('airpg.game.chapters', value ? '0' : '1')
+      return !value
+    })
+  }, [])
+
   const changeSayTarget = useCallback((value: string) => {
     setSayTarget(value)
     window.localStorage.setItem('airpg.game.sayTarget', value)
@@ -643,10 +624,17 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   )
 
   const act = useCallback(
-    async (rawAction: string, displayAction?: string) => {
+    async (
+      rawAction: string,
+      displayAction?: string,
+      from?: { state: GameState; turns: TurnRecord[]; detail: CampaignDetail },
+    ) => {
       const action = rawAction.trim()
       const shownAction = (displayAction ?? rawAction).trim() || action
-      if (!action || pending || !state) return
+      const baseState = from?.state ?? state
+      const baseTurns = from?.turns ?? turns
+      const baseDetail = from?.detail ?? detail
+      if (!action || pending || !baseState) return
 
       if (!modelProvider) {
         setError(t('game.noProvider'))
@@ -662,12 +650,12 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
 
       const task = (async () => {
         try {
-          let context: string | undefined = detail?.campaign.premise ?? undefined
+          let context: string | undefined = baseDetail?.campaign.premise ?? undefined
           let nextCursor: number | undefined
 
-          if (detail?.campaign.mode === 'book' && detail.campaign.bookId) {
-            const world = detail.campaign.bookTitle ?? detail.campaign.title
-            const adherence = detail.campaign.bookAdherence ?? 0.7
+          if (baseDetail?.campaign.mode === 'book' && baseDetail.campaign.bookId) {
+            const world = baseDetail.campaign.bookTitle ?? baseDetail.campaign.title
+            const adherence = baseDetail.campaign.bookAdherence ?? 0.7
             const canon = profile
               ? [
                   profile.summary ? `СЮЖЕТ КНИГИ: ${profile.summary}` : '',
@@ -681,12 +669,12 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                 ? `НАЧАЛО КНИГИ (канон):\n${bookExcerpt}`
                 : ''
 
-            if (detail.campaign.bookMode === 'universe') {
+            if (baseDetail.campaign.bookMode === 'universe') {
               // Universe campaigns never replay the plot, but they must not
               // invent facts that contradict the book's world.
               context = [
-                detail.campaign.premise,
-                castBrief(detail.campaign.cast),
+                baseDetail.campaign.premise,
+                castBrief(baseDetail.campaign.cast),
                 `Вселенная книги «${world}». Сюжет книги не разыгрывается и не пересказывается. ` +
                   'СТРОГО опирайся на канон ниже: мир, эпоху, места, правила, тон и реалии. ' +
                   'Не вводи факты, противоречащие канону; если чего-то нет в каноне, оставайся правдоподобным и не спорь с ним.',
@@ -699,9 +687,9 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
               // The model is trusted with the rest of the chapter so it can steer
               // the scene toward canon, but it must not reveal future events.
               const beat = await bookScene(
-                detail.campaign.bookId,
-                detail.campaign.chapter,
-                detail.campaign.bookCursor,
+                baseDetail.campaign.bookId,
+                baseDetail.campaign.chapter,
+                baseDetail.campaign.bookCursor,
                 1600,
                 1400,
                 24000,
@@ -712,8 +700,8 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                 return
               }
               context = [
-                detail.campaign.premise,
-                castBrief(detail.campaign.cast),
+                baseDetail.campaign.premise,
+                castBrief(baseDetail.campaign.cast),
                 canon,
                 `ТЫ ЗНАЕШЬ СЮЖЕТ ЭТОЙ ГЛАВЫ НАПЕРЁД. Игрок — нет. ` +
                   'Веди сцену к канону, но не пересказывай будущие события, не называй их и не намекай на них прямо. ' +
@@ -732,7 +720,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
               nextCursor = beat.nextCursor
             }
           } else {
-            context = [detail?.campaign.premise, castBrief(detail?.campaign.cast ?? [])]
+            context = [baseDetail?.campaign.premise, castBrief(baseDetail?.campaign.cast ?? [])]
               .filter(Boolean)
               .join('\n\n')
           }
@@ -740,8 +728,8 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           const alive = () => token === runToken.current
           const result = await runScene({
             provider: modelProvider,
-            state,
-            turns: turns.map((turn) => ({ action: turn.action, narration: turn.narration })),
+            state: baseState,
+            turns: baseTurns.map((turn) => ({ action: turn.action, narration: turn.narration })),
             action,
             context: context || undefined,
             locale,
@@ -794,7 +782,8 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             await deleteLastTurn(campaignId)
             return
           }
-          setTurns((previous) => [...previous, record])
+          if (from) setTurns([...from.turns, record])
+          else setTurns((previous) => [...previous, record])
           await persist(result.state, result.choices, undefined, nextCursor)
         } catch (reason) {
           if (reason instanceof CancelledError) {
@@ -829,6 +818,34 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     return () => window.removeEventListener('airpg:proceed', handler)
   }, [act, draft, locale, mode, pending, sayTarget])
 
+  /** Rewinds one step and reruns the same player action. */
+  const regenerate = useCallback(async () => {
+    if (!state || pending || regenerateBusy || turns.length === 0) return
+    const last = turns[turns.length - 1]
+    const ok = await askConfirm(t('game.regenerateConfirm'), t('game.regenerate'))
+    if (!ok) return
+    setRegenerateBusy(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const value =
+        turns.length >= 2
+          ? await rewindCampaign(campaignId, turns.length - 2)
+          : await restartCampaign(campaignId)
+      const baseState = normalizeState(value.state)
+      setDetail(value)
+      setState(baseState)
+      setChoices(value.choices)
+      setTurns(cleanTurns(value.turns))
+      setDraft('')
+      await act(last.action, last.action, { state: baseState, turns: value.turns, detail: value })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setRegenerateBusy(false)
+    }
+  }, [act, campaignId, pending, regenerateBusy, state, t, turns])
+
   /** Stops the model and rolls the campaign back to the turn before this one. */
   const cancel = useCallback(async () => {
     if (!pending || !detail || !state) return
@@ -848,7 +865,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
       setDetail(value)
       setState(normalizeState(value.state))
       setChoices(value.choices)
-      setTurns(value.turns)
+      setTurns(cleanTurns(value.turns))
       setPending(null)
       setStage(null)
       setDraft(action)
@@ -910,7 +927,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         setDetail(value)
         setState(normalizeState(value.state))
         setChoices(value.choices)
-        setTurns(value.turns)
+        setTurns(cleanTurns(value.turns))
         setDraft('')
         setNotice(t('game.rewindDone', { turn: index + 1 }))
       } catch (reason) {
@@ -936,62 +953,6 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
     window.addEventListener('airpg:rewind', handler)
     return () => window.removeEventListener('airpg:rewind', handler)
   }, [pending, rewindTo, t, turns.length])
-
-  /** Player-side rest: no model call, so a night cannot be refused or invented. */
-  const rest = useCallback(async () => {
-    if (!state || pending || restBusy) return
-    setRestBusy(true)
-    try {
-      const next: GameState = {
-        ...state,
-        character: { ...state.character, hp: state.character.maxHp, stats: { ...state.character.stats } },
-        inventory: state.inventory.map((item) => ({
-          ...item,
-          ...(item.tags
-            ? { tags: item.tags.filter((tag) => !/сломан|поврежд|broken|damaged/i.test(tag)) }
-            : {}),
-        })),
-        npcs: state.npcs.map((npc) =>
-          npc.party && npc.alive !== false && npc.maxHp !== undefined
-            ? { ...npc, hp: npc.maxHp }
-            : { ...npc },
-        ),
-        clock: {
-          day: state.clock.day + (state.clock.minute + 480 >= 1440 ? 1 : 0),
-          minute: (state.clock.minute + 480) % 1440,
-        },
-      }
-      for (const item of next.inventory) {
-        if (item.tags && item.tags.length === 0) delete item.tags
-      }
-      await persist(next, choices)
-      setNotice(t('game.restDone'))
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
-    } finally {
-      setRestBusy(false)
-    }
-  }, [choices, pending, persist, restBusy, state, t])
-
-  /** Folds two cards for the same person into the one the player chose. */
-  const mergeCards = useCallback(
-    async (keepName: string, otherName: string) => {
-      if (!state || pending) return
-      const next = cloneState(state)
-      const keep = next.npcs.find((npc) => npc.name === keepName)
-      const other = next.npcs.find((npc) => npc.name === otherName)
-      if (!keep || !other) return
-      mergeNpc(keep, other)
-      next.npcs = next.npcs.filter((npc) => npc !== other)
-      try {
-        await persist(next, choices)
-        setNotice(t('game.mergeDone', { name: keep.name }))
-      } catch (reason) {
-        setError(reason instanceof Error ? reason.message : String(reason))
-      }
-    },
-    [choices, pending, persist, state, t],
-  )
 
   /** Spends one attribute point from the player's pool. */
   const raiseStat = useCallback(
@@ -1092,7 +1053,15 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
   const contextTokens = Math.max(0, Math.round(contextChars / 4))
 
   return (
-    <div className={['game', sidebarOpen ? 'is-sidebar-open' : ''].filter(Boolean).join(' ')}>
+    <div
+      className={[
+        'game',
+        sidebarOpen ? 'is-sidebar-open' : '',
+        chaptersOpen ? 'is-chapters-open' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
       <aside className="game__chapters">
         <button type="button" className="backlink" onClick={onBack}>
           <Icon name="back" size={15} />
@@ -1216,6 +1185,18 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           ) : null}
         </div>
       </aside>
+
+      <button
+        type="button"
+        className="game__chaptersHandle"
+        title={chaptersOpen ? t('sidebar.chaptersHide') : t('sidebar.chaptersShow')}
+        aria-label={chaptersOpen ? t('sidebar.chaptersHide') : t('sidebar.chaptersShow')}
+        aria-expanded={chaptersOpen}
+        onClick={toggleChapters}
+      >
+        <Icon name={chaptersOpen ? 'chevron-left' : 'chevron-right'} size={15} />
+        <span>{t('game.history')}</span>
+      </button>
 
       <section className="game__stage">
         <div className="narration" ref={feedRef}>
@@ -1443,6 +1424,16 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                 <span>{t('game.reasoning')}</span>
               </label>
             </div>
+            <Button
+              variant="ghost"
+              type="button"
+              icon="refresh"
+              onClick={() => void regenerate()}
+              disabled={pending !== null || regenerateBusy || turns.length === 0}
+              title={t('game.regenerateHint')}
+            >
+              {regenerateBusy ? t('game.regenerating') : t('game.regenerate')}
+            </Button>
             <Button variant="primary" icon="send" type="submit" disabled={pending !== null || !draft.trim()}>
               {pending ? t('game.thinking') : t('game.send')}
             </Button>
@@ -1467,7 +1458,7 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
         aria-expanded={sidebarOpen}
         onClick={() => setSidebarOpen((value) => !value)}
       >
-        <Icon name={sidebarOpen ? 'back' : 'user'} size={16} />
+        <Icon name={sidebarOpen ? 'chevron-right' : 'chevron-left'} size={16} />
         <span>{t('sidebar.panel')}</span>
       </button>
 
@@ -1484,11 +1475,6 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
           </div>
           {character.bio ? <p className="character__bio">{character.bio}</p> : null}
           <BioBlock bio={character.profile} t={t} />
-          <div className="character__rest">
-            <Button variant="ghost" onClick={() => void rest()} disabled={pending !== null || restBusy}>
-              {t('game.rest')}
-            </Button>
-          </div>
           <StatBar label={t('sidebar.hp')} value={character.hp} max={character.maxHp} tone="danger" />
           <StatBar
             label={t('sidebar.xp')}
@@ -1567,8 +1553,6 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
               npcs={party}
               t={t}
               showStats
-              all={state.npcs}
-              onMerge={(keep, other) => void mergeCards(keep, other)}
             />
           )}
         </Panel>
@@ -1583,8 +1567,6 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             <NpcList
               npcs={acquaintances.slice(-10)}
               t={t}
-              all={state.npcs}
-              onMerge={(keep, other) => void mergeCards(keep, other)}
             />
           </Panel>
         ) : null}

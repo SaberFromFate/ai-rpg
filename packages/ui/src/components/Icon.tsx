@@ -20,6 +20,8 @@ export type IconName =
   | 'info'
   | 'spark'
   | 'back'
+  | 'chevron-left'
+  | 'chevron-right'
   | 'server'
   | 'menu'
   | 'refresh'
@@ -107,6 +109,8 @@ const PATHS: Record<IconName, ReactNode> = {
   ),
   spark: <path d="M12 3l1.9 5.4L19.5 10l-5.6 1.6L12 17l-1.9-5.4L4.5 10l5.6-1.6z" />,
   back: <path d="M15 5l-7 7 7 7" />,
+  'chevron-left': <path d="M14.5 5.5L8 12l6.5 6.5" />,
+  'chevron-right': <path d="M9.5 5.5L16 12l-6.5 6.5" />,
   server: (
     <>
       <rect x="3.5" y="4.5" width="17" height="6" rx="1.6" />

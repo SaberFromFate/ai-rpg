@@ -103,6 +103,8 @@ pub fn run() {
             store::book_profile_delete,
             store::book_characters,
             store::campaign_create,
+            store::campaign_duplicate,
+            store::campaign_restart,
             store::campaign_detail,
             store::campaign_save,
             store::campaign_opening_set,

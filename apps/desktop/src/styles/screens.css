@@ -153,19 +153,69 @@
 
 .game {
   --sidebar-w: min(322px, 86vw);
+  --chapters-w: 0px;
   position: relative;
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: var(--chapters-w) minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.game.is-chapters-open {
+  --chapters-w: 248px;
 }
 
 .game__chapters {
+  width: 248px;
+  box-sizing: border-box;
   min-height: 0;
   overflow-y: auto;
   padding: 18px 14px 24px;
   background: var(--bg-elev);
   border-right: 1px solid var(--line);
+  transition: transform 0.18s ease;
+}
+
+.game:not(.is-chapters-open) .game__chapters {
+  transform: translateX(-100%);
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.game__chaptersHandle {
+  position: absolute;
+  top: 50%;
+  left: var(--chapters-w);
+  z-index: 14;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 4px;
+  border: 1px solid var(--line-strong);
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition:
+    left 0.18s ease,
+    color 0.15s ease,
+    background 0.15s ease;
+}
+
+.game__chaptersHandle:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.game__chaptersHandle span {
+  writing-mode: vertical-rl;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .backlink {
@@ -523,7 +573,7 @@
 /* A docked panel keeps the prose column from being covered on wide screens. */
 @media (min-width: 1280px) {
   .game.is-sidebar-open {
-    grid-template-columns: 248px minmax(0, 1fr) var(--sidebar-w);
+    grid-template-columns: var(--chapters-w) minmax(0, 1fr) var(--sidebar-w);
   }
 
   .game.is-sidebar-open .game__sidebar {
@@ -1099,8 +1149,12 @@
 /* ---------- Narrow windows ---------- */
 
 @media (max-width: 1180px) {
-  .game {
-    grid-template-columns: 220px minmax(0, 1fr);
+  .game.is-chapters-open {
+    --chapters-w: 220px;
+  }
+
+  .game__chapters {
+    width: 220px;
   }
 }
 
@@ -1118,11 +1172,17 @@
 }
 
 @media (max-width: 1060px) {
-  .game {
+  .game,
+  .game.is-chapters-open {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .game__chapters {
+  .game__chapters,
+  .game:not(.is-chapters-open) .game__chapters {
+    display: none;
+  }
+
+  .game__chaptersHandle {
     display: none;
   }
 

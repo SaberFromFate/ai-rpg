@@ -121,6 +121,7 @@ export function LibraryScreen({
                   className="card-delete card-action--copy"
                   title={t('library.copySetup')}
                   aria-label={t('library.copySetup')}
+                  disabled={busy !== null}
                   onClick={() => onCopyCampaign(campaign)}
                 >
                   <Icon name="copy" size={13} />

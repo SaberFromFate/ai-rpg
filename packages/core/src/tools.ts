@@ -72,6 +72,15 @@ function asString(value: unknown, field: string): string {
   return value.trim()
 }
 
+/** Item names from models differ in extra spaces, quotes and case. */
+function itemKey(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[«»"'`]/g, '')
+    .replace(/\s+/g, ' ')
+}
+
 /** Finds a person by current name or by any name they were known under. */
 function findNpc(npcs: NpcState[], name: string): NpcState | undefined {
   return npcs.find((npc) => sameNpcName(npc, name))
@@ -83,12 +92,20 @@ function findNpc(npcs: NpcState[], name: string): NpcState | undefined {
  * character that matches an existing party member's race and role is treated as
  * that same person.
  */
-function findNpcTwin(npcs: NpcState[], candidate: { name: string; role?: string; profile?: CharacterBio; party: boolean }): NpcState | undefined {
+function findNpcTwin(npcs: NpcState[], candidate: { name: string; role?: string; profile?: CharacterBio; party: boolean; notes?: string }): NpcState | undefined {
   const race = candidate.profile?.race?.trim().toLowerCase()
-  if (!race) return undefined
   const role = (candidate.role ?? candidate.profile?.className ?? '').trim().toLowerCase()
   return npcs.find((npc) => {
     if (npc.alive === false) return false
+    // Never fold two acquaintances together: two guards or two bandits can
+    // share a race and a role and still be different people.
+    if (!npc.party && !candidate.party) return false
+    if (npc.party && candidate.party) {
+      // “Она раскрыла имя — Шани” is direct evidence even without a race sheet.
+      if (npcKey(npc.notes ?? '').includes(npcKey(candidate.name))) return true
+      if (npcKey(candidate.notes ?? '').includes(npcKey(npc.name))) return true
+    }
+    if (!race) return false
     const otherRace = npc.profile?.race?.trim().toLowerCase()
     if (!otherRace || otherRace !== race) return false
     const otherRole = (npc.role ?? npc.profile?.className ?? '').trim().toLowerCase()
@@ -209,8 +226,15 @@ export const inventoryAdd: ToolDefinition = {
   run(args, context) {
     const name = asString(args.name, 'name')
     const quantity = Math.max(1, Math.round(asNumber(args.quantity, 'quantity', 1)))
-    const tags = Array.isArray(args.tags) ? args.tags.filter((tag): tag is string => typeof tag === 'string') : undefined
-    const existing = context.state.inventory.find((item) => item.name.toLowerCase() === name.toLowerCase())
+    const tags = Array.isArray(args.tags)
+      ? args.tags.filter((tag): tag is string => typeof tag === 'string')
+      : typeof args.tags === 'string'
+        ? args.tags
+            .split(',')
+            .map((tag) => tag.trim())
+            .filter(Boolean)
+        : undefined
+    const existing = context.state.inventory.find((item) => itemKey(item.name) === itemKey(name))
     if (existing) {
       existing.quantity += quantity
       if (tags?.length) existing.tags = tags
@@ -235,7 +259,7 @@ export const inventoryRemove: ToolDefinition = {
   run(args, context) {
     const name = asString(args.name, 'name')
     const quantity = Math.max(1, Math.round(asNumber(args.quantity, 'quantity', 1)))
-    const index = context.state.inventory.findIndex((item) => item.name.toLowerCase() === name.toLowerCase())
+    const index = context.state.inventory.findIndex((item) => itemKey(item.name) === itemKey(name))
     if (index < 0) throw new Error(`Предмета «${name}» нет в инвентаре`)
     const item = context.state.inventory[index]
     if (item.quantity < quantity) throw new Error(`В инвентаре только ${item.quantity} × «${name}»`)
@@ -585,6 +609,7 @@ export const npcUpdate: ToolDefinition = {
         role,
         profile: bio,
         party: args.party === true,
+        notes,
       })
     }
 
@@ -1114,7 +1139,11 @@ export function toolMessages(invocations: ToolInvocation[], calls: ToolCall[], r
   return invocations
     .filter((invocation) => invocation.round === round)
     .map((invocation) => {
-      const call = calls.find((item) => item.name === invocation.name)
+      // Pair by call id when the provider gave one: two calls to the same tool
+      // in one round must receive their own results, not the first one.
+      const call =
+        calls.find((item) => invocation.callId && item.id === invocation.callId) ??
+        calls.find((item) => item.name === invocation.name)
       const payload = invocation.ok ? invocation.result : { error: invocation.error }
       return {
         role: 'tool' as const,

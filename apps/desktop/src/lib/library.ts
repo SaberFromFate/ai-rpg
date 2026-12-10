@@ -228,6 +228,16 @@ export async function deleteCampaign(campaignId: string): Promise<void> {
   await invoke('campaign_delete', { campaignId })
 }
 
+/** Copies the campaign from its creation snapshot, without any turns. */
+export async function duplicateCampaign(campaignId: string, title?: string): Promise<CampaignSummary> {
+  return invoke<CampaignSummary>('campaign_duplicate', { campaignId, title: title ?? null })
+}
+
+/** Deletes every turn and returns the campaign to its creation snapshot. */
+export async function restartCampaign(campaignId: string): Promise<CampaignDetail> {
+  return invoke<CampaignDetail>('campaign_restart', { campaignId })
+}
+
 /** Per-campaign model setup: provider id and reasoning toggle. */
 export async function updateCampaignMeta(
   campaignId: string,

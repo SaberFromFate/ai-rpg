@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager, State};
 
 pub struct Db(pub Mutex<Connection>);
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -93,6 +93,9 @@ fn migrate(connection: &Connection) -> Result<(), String> {
     }
     if version < 7 {
         migrate_v7(connection)?;
+    }
+    if version < 8 {
+        migrate_v8(connection)?;
     }
     Ok(())
 }
@@ -251,6 +254,29 @@ fn migrate_v7(connection: &Connection) -> Result<(), String> {
              ALTER TABLE turns ADD COLUMN state_json TEXT;
              ALTER TABLE turns ADD COLUMN book_cursor INTEGER;
              PRAGMA user_version = 7;
+             COMMIT;",
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The creation snapshot is what makes “duplicate campaign” and “regenerate
+/// from the start” exact. Campaigns created before 0.3.7 fall back to their
+/// earliest turn snapshot, which is the closest available starting point.
+fn migrate_v8(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "BEGIN;
+             ALTER TABLE campaigns ADD COLUMN initial_state_json TEXT;
+             ALTER TABLE campaigns ADD COLUMN initial_choices_json TEXT NOT NULL DEFAULT '[]';
+             UPDATE campaigns SET initial_state_json = (
+               SELECT t.state_json FROM turns t
+               WHERE t.campaign_id = campaigns.id AND t.state_json IS NOT NULL
+               ORDER BY t.idx LIMIT 1
+             ) WHERE initial_state_json IS NULL;
+             UPDATE campaigns SET initial_state_json = state_json
+             WHERE initial_state_json IS NULL;
+             PRAGMA user_version = 8;
              COMMIT;",
         )
         .map_err(|error| error.to_string())?;
@@ -495,7 +521,10 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
         book_adherence: row.get("book_adherence").unwrap_or(0.7),
         opening: row.get("opening").unwrap_or(None),
         provider_id: row.get("provider_id").unwrap_or(None),
-        reasoning: row.get::<_, i64>("reasoning").map(|value| value != 0).unwrap_or(true),
+        reasoning: row
+            .get::<_, i64>("reasoning")
+            .map(|value| value != 0)
+            .unwrap_or(true),
         modules: row
             .get::<_, String>("modules_json")
             .ok()
@@ -512,12 +541,14 @@ fn campaign_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CampaignSummary> {
     })
 }
 
-const BOOK_SELECT: &str = "SELECT b.id, b.title, b.author, b.format, b.chapter_count, b.words, b.chars,
+const BOOK_SELECT: &str =
+    "SELECT b.id, b.title, b.author, b.format, b.chapter_count, b.words, b.chars,
         b.added_at, p.chapter AS progress_chapter, p.scroll AS progress_scroll,
         (b.profile_json IS NOT NULL) AS has_profile
    FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id";
 
-const CAMPAIGN_SELECT: &str = "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
+const CAMPAIGN_SELECT: &str =
+    "SELECT c.id, c.title, c.mode, c.book_id, b.title AS book_title, c.premise,
         c.chapter, c.book_mode, c.book_cursor, c.book_adherence, c.opening, c.provider_id,
         c.reasoning, c.modules_json, c.cast_json, c.created_at, c.updated_at,
         (SELECT COUNT(*) FROM turns t WHERE t.campaign_id = c.id) AS turn_count
@@ -553,7 +584,8 @@ pub fn library_snapshot(db: State<'_, Db>) -> Result<Snapshot, String> {
 #[tauri::command]
 pub fn book_import(db: State<'_, Db>, path: String) -> Result<BookSummary, String> {
     let file = std::path::PathBuf::from(&path);
-    let bytes = std::fs::read(&file).map_err(|error| format!("Не удалось прочитать файл: {error}"))?;
+    let bytes =
+        std::fs::read(&file).map_err(|error| format!("Не удалось прочитать файл: {error}"))?;
     let parsed = crate::books::parse(&file, &bytes)?;
 
     let id = new_id();
@@ -746,7 +778,9 @@ fn scene_slice(
     let ahead = ahead.max(200);
 
     let before_start = (cursor - back).max(0);
-    let before: String = chars[before_start as usize..cursor as usize].iter().collect();
+    let before: String = chars[before_start as usize..cursor as usize]
+        .iter()
+        .collect();
 
     let window_end = (cursor + ahead).min(total);
     let window: String = chars[cursor as usize..window_end as usize].iter().collect();
@@ -975,13 +1009,81 @@ fn all_book_text(connection: &Connection, book_id: &str) -> Result<String, Strin
 
 fn is_name_stopword(word: &str) -> bool {
     const WORDS: &[&str] = &[
-        "the", "a", "an", "and", "or", "but", "if", "then", "when", "where", "who", "what",
-        "why", "how", "he", "she", "they", "we", "you", "i", "it", "his", "her", "their", "our",
-        "your", "my", "this", "that", "these", "those", "there", "here", "chapter", "part",
-        "book", "act", "scene", "mr", "mrs", "miss", "sir", "lord", "lady",
-        "он", "она", "они", "оно", "мы", "вы", "я", "ты", "но", "и", "а", "или", "если",
-        "когда", "где", "кто", "что", "как", "это", "тот", "эта", "эти", "там", "здесь",
-        "глава", "часть", "книга", "господин", "госпожа", "мистер", "миссис",
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "but",
+        "if",
+        "then",
+        "when",
+        "where",
+        "who",
+        "what",
+        "why",
+        "how",
+        "he",
+        "she",
+        "they",
+        "we",
+        "you",
+        "i",
+        "it",
+        "his",
+        "her",
+        "their",
+        "our",
+        "your",
+        "my",
+        "this",
+        "that",
+        "these",
+        "those",
+        "there",
+        "here",
+        "chapter",
+        "part",
+        "book",
+        "act",
+        "scene",
+        "mr",
+        "mrs",
+        "miss",
+        "sir",
+        "lord",
+        "lady",
+        "он",
+        "она",
+        "они",
+        "оно",
+        "мы",
+        "вы",
+        "я",
+        "ты",
+        "но",
+        "и",
+        "а",
+        "или",
+        "если",
+        "когда",
+        "где",
+        "кто",
+        "что",
+        "как",
+        "это",
+        "тот",
+        "эта",
+        "эти",
+        "там",
+        "здесь",
+        "глава",
+        "часть",
+        "книга",
+        "господин",
+        "госпожа",
+        "мистер",
+        "миссис",
     ];
     WORDS.contains(&word)
 }
@@ -1004,7 +1106,23 @@ fn extract_characters(text: &str) -> Vec<BookCharacter> {
             word.push(ch);
         } else {
             flush_word(&mut word, &mut words);
-            if matches!(ch, '.' | '!' | '?' | '\n' | '\r' | ':' | ';' | '…' | '—' | '–' | '"' | '«' | '»' | '(' | ')') {
+            if matches!(
+                ch,
+                '.' | '!'
+                    | '?'
+                    | '\n'
+                    | '\r'
+                    | ':'
+                    | ';'
+                    | '…'
+                    | '—'
+                    | '–'
+                    | '"'
+                    | '«'
+                    | '»'
+                    | '('
+                    | ')'
+            ) {
                 words.push(String::new());
             }
         }
@@ -1077,7 +1195,8 @@ pub async fn book_characters(
         .optional()
         .map_err(|error| error.to_string())?
         .flatten();
-    if let Some(profile) = profile.and_then(|json| serde_json::from_str::<BookProfile>(&json).ok()) {
+    if let Some(profile) = profile.and_then(|json| serde_json::from_str::<BookProfile>(&json).ok())
+    {
         if !profile.characters.is_empty() {
             return Ok(profile.characters);
         }
@@ -1106,8 +1225,8 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
     let timestamp = now_ms();
     connection
         .execute(
-            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, book_adherence, opening, provider_id, reasoning, state_json, choices_json, modules_json, cast_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, book_adherence, opening, provider_id, reasoning, state_json, choices_json, modules_json, cast_json, initial_state_json, initial_choices_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?11, ?12, ?15, ?15)",
             params![
                 id,
                 input.title.trim(),
@@ -1137,13 +1256,175 @@ pub fn campaign_create(db: State<'_, Db>, input: NewCampaign) -> Result<Campaign
         .map_err(|error| error.to_string())
 }
 
+struct CampaignCopySource {
+    title: String,
+    mode: String,
+    book_id: Option<String>,
+    premise: Option<String>,
+    book_mode: String,
+    book_adherence: f64,
+    opening: Option<String>,
+    provider_id: Option<String>,
+    reasoning: i64,
+    modules_json: String,
+    cast_json: String,
+    initial_state_json: Option<String>,
+    state_json: String,
+    initial_choices_json: String,
+    choices_json: String,
+}
+
+/// Turns any snapshot into a playable starting state. Legacy campaigns only
+/// have their earliest turn snapshot, so this removes that first turn's XP and
+/// puts the hero back at full health.
+fn starter_snapshot(raw: &str) -> String {
+    let mut value: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("turn".to_string(), Value::from(0));
+        if let Some(character) = object.get_mut("character").and_then(Value::as_object_mut) {
+            character.insert("xp".to_string(), Value::from(0));
+            if let Some(max_hp) = character.get("maxHp").cloned() {
+                character.insert("hp".to_string(), max_hp);
+            }
+        }
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Duplicates a campaign from its creation snapshot: same world, character and
+/// opening, zero turns.
+#[tauri::command]
+pub fn campaign_duplicate(
+    db: State<'_, Db>,
+    campaign_id: String,
+    title: Option<String>,
+) -> Result<CampaignSummary, String> {
+    let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let source = connection
+        .query_row(
+            "SELECT title, mode, book_id, premise, book_mode, book_adherence, opening,
+                    provider_id, reasoning, modules_json, cast_json, initial_state_json,
+                    state_json, initial_choices_json, choices_json
+               FROM campaigns WHERE id = ?1",
+            params![campaign_id],
+            |row| {
+                Ok(CampaignCopySource {
+                    title: row.get(0)?,
+                    mode: row.get(1)?,
+                    book_id: row.get(2)?,
+                    premise: row.get(3)?,
+                    book_mode: row.get(4)?,
+                    book_adherence: row.get(5)?,
+                    opening: row.get(6)?,
+                    provider_id: row.get(7)?,
+                    reasoning: row.get(8)?,
+                    modules_json: row.get(9)?,
+                    cast_json: row.get(10)?,
+                    initial_state_json: row.get(11)?,
+                    state_json: row.get(12)?,
+                    initial_choices_json: row.get(13)?,
+                    choices_json: row.get(14)?,
+                })
+            },
+        )
+        .map_err(|error| format!("Кампания не найдена: {error}"))?;
+
+    let state_json = starter_snapshot(
+        source
+            .initial_state_json
+            .as_deref()
+            .unwrap_or(&source.state_json),
+    );
+    let choices_json = if source.initial_choices_json.trim().is_empty() {
+        source.choices_json
+    } else {
+        source.initial_choices_json
+    };
+    let title = title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("{} (копия)", source.title));
+
+    let id = new_id();
+    let timestamp = now_ms();
+    connection
+        .execute(
+            "INSERT INTO campaigns (id, title, mode, book_id, premise, chapter, book_mode, book_cursor, book_adherence, opening, provider_id, reasoning, state_json, choices_json, modules_json, cast_json, initial_state_json, initial_choices_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?11, ?12, ?15, ?15)",
+            params![
+                id,
+                title,
+                source.mode,
+                source.book_id,
+                source.premise,
+                source.book_mode,
+                source.book_adherence,
+                source.opening,
+                source.provider_id,
+                source.reasoning,
+                state_json,
+                choices_json,
+                source.modules_json,
+                source.cast_json,
+                timestamp
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+
+    connection
+        .query_row(
+            &format!("{CAMPAIGN_SELECT} WHERE c.id = ?1"),
+            params![id],
+            campaign_row,
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Returns a campaign to its creation snapshot and deletes every turn. Used by
+/// “regenerate the last turn” when the last turn is also the first one.
+#[tauri::command]
+pub fn campaign_restart(db: State<'_, Db>, campaign_id: String) -> Result<CampaignDetail, String> {
+    let mut connection = db.0.lock().map_err(|_| "База занята".to_string())?;
+    let (initial_state, state_json, initial_choices): (Option<String>, String, String) = connection
+        .query_row(
+            "SELECT initial_state_json, state_json, initial_choices_json FROM campaigns WHERE id = ?1",
+            params![campaign_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| format!("Кампания не найдена: {error}"))?;
+    let state_json = starter_snapshot(initial_state.as_deref().unwrap_or(&state_json));
+
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "DELETE FROM turns WHERE campaign_id = ?1",
+            params![campaign_id],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute(
+            "UPDATE campaigns SET state_json = ?2, choices_json = ?3,
+                chapter = 0, book_cursor = 0, updated_at = ?4 WHERE id = ?1",
+            params![campaign_id, state_json, initial_choices, now_ms()],
+        )
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())?;
+
+    campaign_detail_impl(&connection, &campaign_id)
+}
+
 #[tauri::command]
 pub fn campaign_detail(db: State<'_, Db>, campaign_id: String) -> Result<CampaignDetail, String> {
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
     campaign_detail_impl(&connection, &campaign_id)
 }
 
-fn campaign_detail_impl(connection: &Connection, campaign_id: &str) -> Result<CampaignDetail, String> {
+fn campaign_detail_impl(
+    connection: &Connection,
+    campaign_id: &str,
+) -> Result<CampaignDetail, String> {
     let campaign = connection
         .query_row(
             &format!("{CAMPAIGN_SELECT} WHERE c.id = ?1"),
@@ -1245,7 +1526,12 @@ pub fn campaign_meta_update(
                 provider_id = CASE WHEN ?2 = '' THEN NULL ELSE COALESCE(?2, provider_id) END,
                 reasoning = COALESCE(?3, reasoning), updated_at = ?4
               WHERE id = ?1",
-            params![campaign_id, provider_id, reasoning.map(|value| value as i64), now_ms()],
+            params![
+                campaign_id,
+                provider_id,
+                reasoning.map(|value| value as i64),
+                now_ms()
+            ],
         )
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -1281,10 +1567,7 @@ pub fn campaign_opening_set(
 /// Removes the last turn. Used when a cancelled generation managed to persist
 /// before the interface noticed the cancel.
 #[tauri::command]
-pub fn turn_delete_last(
-    db: State<'_, Db>,
-    campaign_id: String,
-) -> Result<Option<i64>, String> {
+pub fn turn_delete_last(db: State<'_, Db>, campaign_id: String) -> Result<Option<i64>, String> {
     let connection = db.0.lock().map_err(|_| "База занята".to_string())?;
     let last: Option<i64> = connection
         .query_row(
@@ -1461,7 +1744,8 @@ pub fn campaign_rewind(
 
 // `OptionalExtension` is used by the row helpers above through `get`.
 #[allow(dead_code)]
-fn _assert_optional_extension(connection: &Connection) -> Option<i64> {    connection
+fn _assert_optional_extension(connection: &Connection) -> Option<i64> {
+    connection
         .query_row("SELECT 1", [], |row| row.get(0))
         .optional()
         .ok()
@@ -1474,7 +1758,9 @@ mod tests {
 
     fn memory() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
         migrate(&connection).unwrap();
         connection
     }
@@ -1492,6 +1778,31 @@ mod tests {
     }
 
     #[test]
+    fn starter_snapshot_resets_progress_but_keeps_setup() {
+        let raw = r#"{"turn":7,"character":{"name":"Райдер","xp":40,"hp":2,"maxHp":20},"inventory":[{"name":"винтовка","quantity":1}],"location":"лагерь"}"#;
+        let state: Value = serde_json::from_str(&starter_snapshot(raw)).unwrap();
+        assert_eq!(state["turn"], 0);
+        assert_eq!(state["character"]["xp"], 0);
+        assert_eq!(state["character"]["hp"], 20);
+        assert_eq!(state["location"], "лагерь");
+        assert_eq!(state["inventory"][0]["name"], "винтовка");
+    }
+
+    #[test]
+    fn schema_has_creation_snapshots() {
+        let connection = memory();
+        let columns: Vec<String> = connection
+            .prepare("PRAGMA table_info(campaigns)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(columns.iter().any(|name| name == "initial_state_json"));
+        assert!(columns.iter().any(|name| name == "initial_choices_json"));
+    }
+
+    #[test]
     fn canon_slice_never_leaks_future_text() {
         let chapter = format!(
             "{}\n\n{}\n\n{}",
@@ -1499,8 +1810,7 @@ mod tests {
             "Второй фрагмент ".repeat(60),
             "РАЗВЯЗКА, которую знать рано ".repeat(60)
         );
-        let (before, fragment, _future, next, _total, end) =
-            scene_slice(&chapter, 0, 400, 900, 0);
+        let (before, fragment, _future, next, _total, end) = scene_slice(&chapter, 0, 400, 900, 0);
         assert!(before.is_empty());
         assert!(fragment.chars().count() <= 900);
         assert!(!fragment.contains("РАЗВЯЗКА"));
@@ -1533,8 +1843,7 @@ mod tests {
     #[test]
     fn canon_slice_reports_the_end_of_a_chapter() {
         let chapter = "Короткая глава.";
-        let (_before, fragment, _future, next, total, end) =
-            scene_slice(chapter, 0, 100, 1000, 0);
+        let (_before, fragment, _future, next, total, end) = scene_slice(chapter, 0, 100, 1000, 0);
         assert_eq!(fragment, chapter);
         assert_eq!(next, total);
         // The beat itself is still playable; the end is reported once consumed.
@@ -1623,13 +1932,17 @@ mod tests {
             )
             .unwrap();
 
-        connection.execute("DELETE FROM books WHERE id = 'b1'", []).unwrap();
+        connection
+            .execute("DELETE FROM books WHERE id = 'b1'", [])
+            .unwrap();
 
         let chapters: i64 = connection
             .query_row("SELECT COUNT(*) FROM book_chapters", [], |row| row.get(0))
             .unwrap();
         let progress: i64 = connection
-            .query_row("SELECT COUNT(*) FROM reading_progress", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM reading_progress", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(chapters, 0);
         assert_eq!(progress, 0);

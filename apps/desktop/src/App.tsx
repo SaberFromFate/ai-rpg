@@ -13,6 +13,7 @@ import { askConfirm } from './lib/confirm'
 import {
   deleteBook,
   deleteCampaign,
+  duplicateCampaign,
   librarySnapshot,
   pickAndImportBooks,
   saveBookProfile,
@@ -185,54 +186,25 @@ export function App() {
     setScreen('reader')
   }, [])
 
-  /** Copies the initial conditions of a campaign, without any turns. */
+  /** Duplicates a campaign from its very beginning, without any turns. */
   const copyCampaign = useCallback(
     async (campaign: CampaignSummary) => {
-      const mode =
-        campaign.mode === 'book'
-          ? `${t('library.mode.book')} — ${
-              campaign.bookMode === 'universe'
-                ? t('campaign.bookMode.universe')
-                : t('campaign.bookMode.plot')
-            }`
-          : t('library.mode.original')
-      const cast = campaign.cast
-        .map(
-          (member) =>
-            `- ${member.name}${member.role ? ` — ${member.role}` : ''}${member.player ? ` (${t('game.copyPlayer')})` : ''}` +
-            `${member.replaces ? ` [${t('game.copyReplaces')}: ${member.replaces}]` : ''}` +
-            `${member.description ? `\n  ${member.description}` : ''}`,
-        )
-        .join('\n')
-      const body = [
-        `# ${campaign.title}`,
-        `${t('game.copyMode')}: ${mode}`,
-        campaign.bookTitle ? `${t('game.copyBook')}: ${campaign.bookTitle}` : '',
-        campaign.mode === 'book'
-          ? `${t('game.copyAdherence')}: ${Math.round((campaign.bookAdherence ?? 0) * 100)}%`
-          : '',
-        campaign.premise ? `\n## ${t('game.copyPremise')}\n${campaign.premise}` : '',
-        cast ? `\n## ${t('game.copyCast')}\n${cast}` : '',
-        campaign.opening ? `\n## ${t('game.copyOpening')}\n${campaign.opening}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n')
-
+      if (busy) return
+      setBusy(t('library.copying'))
       try {
-        await navigator.clipboard.writeText(body)
-      } catch {
-        const area = document.createElement('textarea')
-        area.value = body
-        area.style.position = 'fixed'
-        area.style.opacity = '0'
-        document.body.appendChild(area)
-        area.select()
-        document.execCommand('copy')
-        area.remove()
+        const copy = await duplicateCampaign(
+          campaign.id,
+          t('library.copyTitle', { title: campaign.title }),
+        )
+        await reloadLibrary()
+        setToast(t('library.copyCampaignDone', { title: copy.title }))
+      } catch (reason) {
+        setToast(reason instanceof Error ? reason.message : String(reason))
+      } finally {
+        setBusy(null)
       }
-      setToast(t('library.copySetupDone'))
     },
-    [t],
+    [busy, reloadLibrary, t],
   )
 
   const removeCampaign = useCallback(    async (campaign: CampaignSummary) => {
@@ -299,7 +271,7 @@ export function App() {
         case 'copy_setup': {
           const campaign = snapshot.campaigns.find((item) => item.id === activeCampaign)
           if (campaign) void copyCampaign(campaign)
-          else setToast(t('game.copySetupDone'))
+          else setToast(t('library.copyNoCampaign'))
           break
         }
         case 'theme_dark':

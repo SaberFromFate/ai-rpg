@@ -1,4 +1,11 @@
-import { MAX_LEVEL, ensureNpcStats, type GameState, type NpcState } from './types'
+import {
+  MAX_LEVEL,
+  ensureNpcStats,
+  HP_PER_LEVEL,
+  STAT_POINTS_PER_LEVEL,
+  type GameState,
+  type NpcState,
+} from './types'
 
 /**
  * Level progression shared by the player and the party.
@@ -9,9 +16,7 @@ import { MAX_LEVEL, ensureNpcStats, type GameState, type NpcState } from './type
  * model, which knows how the story shaped them.
  */
 
-export { MAX_LEVEL, ensureNpcStats }
-export const STAT_POINTS_PER_LEVEL = 2
-export const HP_PER_LEVEL = 3
+export { MAX_LEVEL, ensureNpcStats, STAT_POINTS_PER_LEVEL, HP_PER_LEVEL }
 
 /** XP needed to go from `level` to the next one. */
 export function xpToNext(level: number): number {

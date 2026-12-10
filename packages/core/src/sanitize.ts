@@ -54,7 +54,7 @@ const JSON_ONLY_LINE = /^\s*\{.*"(?:name|arguments|tool_calls?)"\s*:.*\}\s*$/
 function stripToolTags(text: string): string {
   return text
     .replace(/<\s*tool_call\s*>[\s\S]*?<\s*\/\s*tool_call\s*>/gi, '')
-    .replace(/<\s*tool_call\s*>[\s\S]*$/i, '')
+    .replace(/<\s*tool_call\s*>\s*(?=\{)[\s\S]*$/i, '')
     .replace(/<\s*\/?\s*tool_call\s*>/gi, '')
 }
 

@@ -272,9 +272,9 @@ const CHARACTER_SCHEMA = `{
     "traits": ["особенность", "особенность"]
   },
   "level": 1,
-  "hp": 12,
-  "maxHp": 12,
-  "stats": { "Сила": 10, "Ловкость": 12, "Воля": 10, "Интеллект": 10, "Мудрость": 10, "Харизма": 10 },
+  "hp": 15,
+  "maxHp": 15,
+  "stats": { "Сила": 15, "Ловкость": 15, "Воля": 15, "Интеллект": 15, "Мудрость": 15, "Харизма": 15 },
   "inventory": ["предмет", "предмет"]
 }`
 
@@ -375,9 +375,9 @@ export async function generateCharacter(request: CharacterRequest): Promise<Gene
   const stats: Record<string, number> = {}
   const rawStats = (parsed.stats ?? {}) as Record<string, unknown>
   for (const name of DEFAULT_STATS) {
-    stats[name] = number(rawStats[name], name === 'Ловкость' ? 12 : 10, 3, 18)
+    stats[name] = number(rawStats[name], 15, 3, 18)
   }
-  const maxHp = number(parsed.maxHp, 12, 1, 999)
+  const maxHp = number(parsed.maxHp, 15, 1, 999)
   const hp = number(parsed.hp, maxHp, 0, maxHp)
   const inventory = Array.isArray(parsed.inventory)
     ? parsed.inventory

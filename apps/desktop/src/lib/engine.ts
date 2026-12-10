@@ -1,9 +1,11 @@
 import {
   normalizeModules,
   normalizeState,
+  reconcileState,
   runNarration,
   runTurn,
   selectTools,
+  splitNarration,
   type ChatClient,
   type ChatMessage,
   type Choice,
@@ -228,17 +230,27 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
       })
 
       if (result.narration.trim()) {
-        const proseChoices = choicesFromProse(result.narration)
+        let narration = result.narration
+        let choices = result.choices
+        let protocol: SceneProtocol = result.choices.length > 0 ? 'tools' : 'fallback'
+        if (choices.length === 0) {
+          // A model that wrote a plain “### ВАРИАНТЫ” block instead of calling
+          // choices.offer must not show that block inside the prose.
+          const split = splitNarration(narration)
+          if (split.choices.length >= 2) {
+            narration = split.narration
+            choices = split.choices
+          } else {
+            const proseChoices = choicesFromProse(narration)
+            if (proseChoices.length > 0) choices = proseChoices
+          }
+        }
         return {
-          narration: result.narration,
+          narration,
           choices:
-            result.choices.length > 0
-              ? result.choices
-              : proseChoices.length > 0
-                ? proseChoices
-                : narrationFallbackChoices(request.locale),
+            choices.length > 0 ? choices : narrationFallbackChoices(request.locale),
           raw: result.narration,
-          protocol: result.choices.length > 0 ? 'tools' : 'fallback',
+          protocol,
           state: result.state,
           invocations: result.invocations,
           warnings: result.warnings,
@@ -267,6 +279,25 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
     maxTokens: request.provider.maxTokens,
   })
   const proseChoices = choicesFromProse(narration.narration)
+  // The narration-only protocol has no tool calls. Run the same state audit so
+  // an item returned in the prose still reaches the inventory, a companion is
+  // marked as party and a finished quest is closed.
+  const nextState = normalizeState({ ...state, turn: state.turn + 1 })
+  const invocations: ToolInvocation[] = []
+  const warnings: string[] = []
+  if (request.tools !== false) {
+    try {
+      invocations.push(
+        ...(await reconcileState({
+          client,
+          state: nextState,
+          narration: narration.narration,
+        })),
+      )
+    } catch (error) {
+      warnings.push(`Сверка состояния не удалась: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   return {
     narration: narration.narration,
     choices:
@@ -277,8 +308,8 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
           : narrationFallbackChoices(request.locale),
     raw: narration.raw,
     protocol: 'narration',
-    state: { ...state, turn: state.turn + 1 },
-    invocations: [],
-    warnings: [],
+    state: nextState,
+    invocations,
+    warnings,
   }
 }
