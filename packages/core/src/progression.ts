@@ -1,4 +1,6 @@
 import {
+  BASE_MAX_HP,
+  DEFAULT_STATS,
   MAX_LEVEL,
   ensureNpcStats,
   HP_PER_LEVEL,
@@ -109,4 +111,62 @@ export function awardExperience(state: GameState, amount: number): ExperienceRes
   }
 
   return result
+}
+
+/**
+ * A companion who joins later should not start at level 1 next to a seasoned
+ * player: they catch up to the player's level and experience on joining.
+ */
+export function syncNpcLevel(npc: NpcState, playerLevel: number, playerXp: number): number {
+  ensureNpcStats(npc)
+  const target = Math.max(1, Math.min(MAX_LEVEL, Math.round(playerLevel)))
+  const from = Math.max(1, Math.round(npc.level ?? 1))
+  const gained = target - from
+  if (gained > 0) {
+    npc.level = target
+    const expected = BASE_MAX_HP + (target - 1) * HP_PER_LEVEL
+    npc.maxHp = Math.max(npc.maxHp ?? 0, expected)
+    npc.hp = npc.maxHp
+    npc.statPoints = (npc.statPoints ?? 0) + gained * STAT_POINTS_PER_LEVEL
+  }
+  npc.xp = Math.max(npc.xp ?? 0, Math.max(0, Math.round(playerXp)))
+  return Math.max(0, gained)
+}
+
+export interface NpcPointSpend {
+  name: string
+  stat: string
+  value: number
+}
+
+/**
+ * Safety net for the party. The model spends companion points itself, based on
+ * the story; if it forgets, leftover points go into the attributes that already
+ * define that companion, so nobody stays half-leveled forever.
+ */
+export function autoSpendNpcPoints(state: GameState): NpcPointSpend[] {
+  const applied: NpcPointSpend[] = []
+  for (const npc of state.npcs) {
+    if (!npc.party || npc.alive === false) continue
+    ensureNpcStats(npc)
+    let points = Math.max(0, Math.round(npc.statPoints ?? 0))
+    if (points === 0) continue
+    const ranked = [...DEFAULT_STATS].sort(
+      (left, right) => (npc.stats?.[right] ?? 0) - (npc.stats?.[left] ?? 0),
+    )
+    let cursor = 0
+    let guard = 0
+    while (points > 0 && guard < 60) {
+      const stat = ranked[cursor % ranked.length]
+      cursor += 1
+      guard += 1
+      const current = npc.stats?.[stat] ?? 0
+      if (current >= 30) continue
+      npc.stats![stat] = current + 1
+      points -= 1
+      applied.push({ name: npc.name, stat, value: current + 1 })
+    }
+    npc.statPoints = points
+  }
+  return applied
 }

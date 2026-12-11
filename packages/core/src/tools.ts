@@ -21,6 +21,7 @@ import {
   awardExperience,
   ensureNpcStats,
   spendStatPoints,
+  syncNpcLevel,
   xpToNext,
   STAT_POINTS_PER_LEVEL,
   HP_PER_LEVEL,
@@ -678,7 +679,13 @@ export const npcUpdate: ToolDefinition = {
         existing.hp = Math.max(0, Math.min(maxHp, current + Math.round(args.hpDelta)))
         if (existing.hp === 0) existing.alive = false
       }
-      if (typeof args.party === 'boolean') existing.party = args.party && existing.alive !== false
+      if (typeof args.party === 'boolean') {
+        const wasParty = existing.party === true
+        existing.party = args.party && existing.alive !== false
+        if (existing.party && !wasParty && args.level === undefined) {
+          syncNpcLevel(existing, state.character.level, state.character.xp)
+        }
+      }
       if (existing.party) ensureNpcStats(existing)
       if (typeof args.alive === 'boolean') {
         if (!args.alive && existing.alive !== false) {
@@ -710,6 +717,9 @@ export const npcUpdate: ToolDefinition = {
       updatedTurn: state.turn + 1,
     }
     if (npc.party) ensureNpcStats(npc)
+    if (npc.party && typeof args.level !== 'number') {
+      syncNpcLevel(npc, state.character.level, state.character.xp)
+    }
     state.npcs.push(npc)
     return { npc: { ...npc } }
   },
@@ -803,8 +813,12 @@ export const partySet: ToolDefinition = {
     const npc = findNpc(context.state.npcs, name)
     if (!npc) throw new Error(`Знакомый «${name}» ещё не встречался`)
     if (inParty && !npc.alive) throw new Error(`«${name}» погиб и не может вступить в команду`)
+    const wasParty = npc.party === true
     npc.party = inParty
-    if (inParty) ensureNpcStats(npc)
+    if (inParty) {
+      ensureNpcStats(npc)
+      if (!wasParty) syncNpcLevel(npc, context.state.character.level, context.state.character.xp)
+    }
     npc.updatedTurn = context.state.turn + 1
     return {
       npc: { ...npc },

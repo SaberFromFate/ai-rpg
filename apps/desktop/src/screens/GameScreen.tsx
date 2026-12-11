@@ -285,9 +285,10 @@ function NpcCard({
         </span>
         <strong>{npc.name}</strong>
         <span className="world-badges">
-          {npc.relationship ? <span className="world-badge is-bond">{npc.relationship}</span> : null}
           {npc.alive === false ? (
             <span className="world-badge is-bad">{t('sidebar.dead')}</span>
+          ) : npc.relationship ? (
+            <span className="world-badge is-bond">{npc.relationship}</span>
           ) : (
             <span className={`world-badge ${attitude.tone}`}>{attitude.text}</span>
           )}

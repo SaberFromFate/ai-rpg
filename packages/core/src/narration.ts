@@ -120,8 +120,8 @@ function systemPrompt(
   const style =
     options.style ??
     (russian
-      ? 'живое тёмное фэнтези: точная атмосферная проза, конкретные детали, вязкий ритм, без пафоса и сухих пересказов'
-      : 'living dark fantasy: precise atmospheric prose, concrete detail, a slow viscous rhythm, no melodrama and no dry summaries')
+      ? 'живое тёмное фэнтези: плотная атмосферная проза с ясной причинно-следственной связью, живые диалоги, конкретные детали, без пафоса и сухих пересказов'
+      : 'living dark fantasy: dense atmospheric prose with clear cause and effect, living dialogue, concrete detail, no melodrama and no dry summaries')
 
   if (!russian) {
     return [
@@ -132,6 +132,10 @@ function systemPrompt(
       '',
       'RULES:',
       '- Continue straight from the player action; never rewrite earlier scenes.',
+      '- Build the scene as a chain of cause and effect: what the player did → what immediately follows → how people and the world react → a new situation at the moment of choice. Do not jump between unrelated events or change place and time without a transition.',
+      '- Write complete, natural sentences, not telegraphic fragments. Each paragraph is one clear step of the scene, linked to the previous one; include only the details that matter.',
+      '- Write dialogue on a new line, starting with an em dash and without quotation marks. Example:\n— Come, she said. — Quietly.',
+      '- Dialogue must sound like living speech: full phrases, normal word order, intonation and pauses. Do not twist word order for “style” or turn speech into a string of fragments.',
       '- Never decide dice outcomes or numbers: no "you lose 3 HP", no dice notation.',
       '- Never invent items, names or locations that contradict the state below.',
       '- Do not repeat what earlier turns already said or did: no repeated lines, descriptions or thoughts. One idea, once.',
@@ -139,8 +143,11 @@ function systemPrompt(
       '- If nobody is present or they stay silent, do not invent their lines to fill the silence.',
       '- Never address the player by their class, race or profession as a form of address (“warrior”, “hunter”, “mage”). Use the name, “you”, or a title that fits the scene.',
       '- Respect every character’s structured bio (gender, race, class, background, goals, traits): it shapes how they speak and act, but never retell it.',
+      '- Characters react consistently: their words and actions follow from their nature, bio and what just happened. No unmotivated turns or random lines.',
       '- Do not describe the options inside the prose. End on the moment of choice, without a summary of what you just wrote.',
       hasContext ? '- The source material below is canon: follow its events, but write your own prose.' : '',
+      '',
+      'BEFORE THE PROSE (think, do not print): what did the player just do → what immediately follows → who reacts and how → what changed around → where does the scene end?',
       '',
       'After the prose, on a new line, add:',
       '### CHOICES',
@@ -164,6 +171,10 @@ function systemPrompt(
     '',
     'ПРАВИЛА:',
     '- Продолжай сцену прямо с действия игрока; не пересказывай предыдущие сцены заново.',
+    '- Строй сцену как причинную цепочку: что игрок сделал → что немедленно из этого следует → как реагируют люди и мир → новая ситуация на моменте выбора. Не перескакивай между несвязанными событиями и не меняй место или время без перехода.',
+    '- Пиши полными, естественными фразами, а не телеграфными обрывками. Каждый абзац — один ясный шаг сцены, связанный с предыдущим; детали — только те, что важны для происходящего.',
+    '- Прямую речь оформляй с новой строки и с тире, без кавычек. Пример:\n— Иди, — сказала она. — Только тихо.',
+    '- Реплики звучат как живая речь: полные фразы, нормальный порядок слов, интонация и паузы. Не коверкай порядок слов ради «стиля» и не превращай речь в набор обрывков.',
     '- Не выдумывай результаты проверок и не пиши числа здоровья, «−3 hp», броски кубиков.',
     '- Не создавай предметы, имена и места, противоречащие состоянию ниже.',
     '- Не повторяй то, что уже было сказано и сделано в предыдущих ходах: ни реплики, ни описания, ни мысли. Одна мысль — один раз.',
@@ -171,8 +182,11 @@ function systemPrompt(
     '- Если собеседника нет или он молчит — не придумывай за него реплики и не заполняй тишину разговором.',
     '- Не называй игрока его классом, расой или профессией как обращением («воин», «стрелок», «охотник», «маг»). Используй имя, «ты» или обращение, уместное в этой сцене.',
     '- Учитывай структурированное досье персонажей (пол, раса, класс, прошлое, цели, особенности): оно определяет их речь и поступки, но не пересказывай его.',
+    '- Персонажи реагируют последовательно: их слова и поступки вытекают из характера, досье и того, что только что произошло. Без немотивированных поворотов и случайных реплик.',
     '- Не перечисляй варианты действий внутри прозы. Заканчивай на моменте выбора, без итогового пересказа только что написанного.',
     hasContext ? '- Текст-источник ниже — канон: следуй его событиям, но пиши своей прозой.' : '',
+    '',
+    'ПЕРЕД ПРОЗОЙ (мысленно, не выводи): что игрок сделал → что немедленно из этого следует → кто и как реагирует → что изменилось вокруг → на каком моменте закончить сцену.',
     '',
     'После прозы с новой строки добавь блок:',
     '### ВАРИАНТЫ',

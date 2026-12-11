@@ -8,7 +8,7 @@ import type {
   TurnResult,
 } from './chat'
 import { buildMessages, buildSystemPrompt } from './prompt'
-import { awardExperience, XP_AWARD } from './progression'
+import { awardExperience, autoSpendNpcPoints, XP_AWARD } from './progression'
 import { reconcileState } from './reconcile'
 import { sanitizeNarration } from './sanitize'
 import { executeTool, selectTools, toolMessages, toolSpecs } from './tools'
@@ -235,6 +235,9 @@ export async function runTurn(options: TurnOptions): Promise<TurnResult> {
   }
 
   const warnings: string[] = [...warningsSeed]
+  // The model spends companion points itself when it remembers; this keeps a
+  // leveled companion from carrying unspent points forever when it forgets.
+  autoSpendNpcPoints(state)
   if (/\b\d{1,3}\s*\/\s*\d{1,3}\b/.test(narrationText)) {
     warnings.push('В прозе указано здоровье — проверь, применён ли character.update.')
   }
