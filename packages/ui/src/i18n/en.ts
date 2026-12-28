@@ -366,6 +366,7 @@ export const en = {
   'tool.quest': 'Quest',
   'tool.story': 'Scene',
   'tool.dialogue': 'Dialogue',
+  'tool.truncated': 'truncated',
   'tool.choices': 'Choices',
   'tool.variants': '{count} options',
   'tool.npcCheck': 'NPC save',

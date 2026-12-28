@@ -175,15 +175,24 @@ function toolDetail(invocation: ToolInvocation, t: Translate): string {
     return t('tool.minutes', { count: Math.round(Number(args.minutes) || 0) })
   }
   if (invocation.name === 'facts.remember' || invocation.name === 'journal.add') return String(args.text ?? '').slice(0, 60)
-  if (invocation.name === 'story.write') {
-    const brief = String(args.brief ?? '')
-    return brief.length > 70 ? `${brief.slice(0, 70)}…` : brief
-  }
-  if (invocation.name === 'dialogue.write') {
-    const participants = Array.isArray(args.participants) ? args.participants.map(String).join(', ') : ''
-    const purpose = String(args.purpose ?? '')
-    const line = participants ? `${participants}: ${purpose}` : purpose
-    return line.length > 70 ? `${line.slice(0, 70)}…` : line
+  if (invocation.name === 'story.write' || invocation.name === 'dialogue.write') {
+    const line =
+      invocation.name === 'story.write'
+        ? (() => {
+            const brief = String(args.brief ?? '')
+            return brief.length > 70 ? `${brief.slice(0, 70)}…` : brief
+          })()
+        : (() => {
+            const participants = Array.isArray(args.participants) ? args.participants.map(String).join(', ') : ''
+            const purpose = String(args.purpose ?? '')
+            const value = participants ? `${participants}: ${purpose}` : purpose
+            return value.length > 70 ? `${value.slice(0, 70)}…` : value
+          })()
+    // A retried or cut piece is visible in the chip: "оборвано" and the number of attempts.
+    const marks: string[] = []
+    if (result.truncated === true) marks.push(t('tool.truncated'))
+    if (typeof result.attempts === 'number' && result.attempts > 1) marks.push(`↻${result.attempts}`)
+    return marks.length > 0 ? `${line} · ${marks.join(' · ')}` : line
   }
   return ''
 }
@@ -779,8 +788,10 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
                 )
               }
             },
-            onStreamReset: () => {
-              if (alive()) setPending((current) => (current ? { ...current, text: '' } : current))
+            onStreamReset: (keep) => {
+              if (alive()) {
+                setPending((current) => (current ? { ...current, text: keep ?? '' } : current))
+              }
             },
           })
 

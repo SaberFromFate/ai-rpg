@@ -365,6 +365,7 @@ export const ru: Messages = {
   'tool.quest': 'Задание',
   'tool.story': 'Сцена',
   'tool.dialogue': 'Диалог',
+  'tool.truncated': 'оборвано',
   'tool.choices': 'Варианты',
   'tool.variants': 'вариантов: {count}',
   'tool.npcCheck': 'Спасбросок НПС',

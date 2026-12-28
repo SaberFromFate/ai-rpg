@@ -126,8 +126,12 @@ export interface SceneRequest {
   onSegment?: () => void
   /** Live phase of the generation, shown above the streamed prose. */
   onStatus?: (status: TurnStatus) => void
-  /** Called when a failed tool attempt has to be retried as plain narration. */
-  onStreamReset?: () => void
+  /**
+   * Called when the engine discards a streamed draft: without an argument the
+   * pending text is cleared completely (fallback to plain narration), with
+   * `keep` it is rolled back to the already accepted pieces of the turn.
+   */
+  onStreamReset?: (keep?: string) => void
 }
 
 export type SceneProtocol = 'tools' | 'narration' | 'fallback'
@@ -227,8 +231,10 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
         language: request.locale,
         tools: selectDirectorTools(normalizeModules(request.modules)),
         temperature: request.provider.temperature,
+        maxTokens: request.provider.maxTokens,
         onTool: request.onTool,
         onSegment: request.onSegment,
+        onStreamReset: request.onStreamReset,
         onStatus: request.onStatus,
       })
 

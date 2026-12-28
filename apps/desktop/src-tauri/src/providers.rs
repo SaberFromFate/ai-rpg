@@ -573,6 +573,34 @@ fn extract_model_ids(value: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Reconciles streamed deltas with the closing `choices[0].message.content`.
+///
+/// Some gateways (GLM via zveno among them) stream only the beginning of the
+/// answer as deltas and put the finished text into the closing message. A
+/// closing message that is longer than the streamed text and continues it is
+/// therefore authoritative. Returns the newly appended suffix, if any.
+fn merge_final_content(streamed: &mut String, content: &str) -> String {
+    if content.is_empty() {
+        return String::new();
+    }
+    if streamed.is_empty() {
+        streamed.push_str(content);
+        return content.to_string();
+    }
+    if content.len() <= streamed.len() {
+        return String::new();
+    }
+    if content.starts_with(streamed.as_str()) {
+        let suffix = content[streamed.len()..].to_string();
+        *streamed = content.to_string();
+        return suffix;
+    }
+    // The closing message is the complete answer even if the streamed deltas
+    // differed from it (for example, a gateway trimmed leading whitespace).
+    *streamed = content.to_string();
+    String::new()
+}
+
 /// Streams a chat completion. Text arrives through the `chat:delta` event,
 /// tool calls are accumulated and returned when the stream ends.
 #[tauri::command]
@@ -762,15 +790,23 @@ pub async fn provider_chat(
         }
     }
 
-    // A closing `message` is authoritative for servers that stream tool calls
-    // as empty deltas and only fill the arguments at the end.
+    // A closing `message` is authoritative for servers that stream only a prefix
+    // of the text (or stream tool calls as empty deltas and fill the arguments
+    // at the end). Reasoning lives in a separate `reasoning_content` field and
+    // never merges into the scene text.
     if let Some(message) = final_message {
-        if text.is_empty() {
-            if let Some(content) = message.get("content").and_then(Value::as_str) {
-                if !content.is_empty() {
-                    text.push_str(content);
-                }
-            }
+        let mut appended = String::new();
+        if let Some(content) = message.get("content").and_then(Value::as_str) {
+            appended = merge_final_content(&mut text, content);
+        }
+        if !appended.is_empty() {
+            let _ = app.emit(
+                "chat:delta",
+                ChatDelta {
+                    request_id: request_id.clone(),
+                    text: appended,
+                },
+            );
         }
         if let Some(items) = message.get("tool_calls").and_then(Value::as_array) {
             if calls.is_empty() {
@@ -1015,5 +1051,35 @@ mod tests {
         assert_eq!(choice["type"], "function");
         assert_eq!(choice["function"]["name"], "choices.offer");
         assert_eq!(normalize_tool_choice(json!("required")), json!("required"));
+    }
+
+    #[test]
+    fn closing_message_extends_a_truncated_stream() {
+        // GLM via zveno: deltas stop mid-word, the closing message has the full text.
+        let mut streamed = String::from("Затылок гудит тупой боль");
+        let suffix = merge_final_content(
+            &mut streamed,
+            "Затылок гудит тупой болью, когда ты поднимаешь голову.",
+        );
+        assert_eq!(streamed, "Затылок гудит тупой болью, когда ты поднимаешь голову.");
+        assert_eq!(suffix, "ю, когда ты поднимаешь голову.");
+    }
+
+    #[test]
+    fn closing_message_fills_empty_stream_and_wins_when_longer() {
+        let mut empty = String::new();
+        assert_eq!(merge_final_content(&mut empty, "Полный текст."), "Полный текст.");
+        assert_eq!(empty, "Полный текст.");
+
+        // A shorter closing message never truncates what was already streamed.
+        let mut streamed = String::from("Полный текст уже здесь.");
+        assert_eq!(merge_final_content(&mut streamed, "Полный текст"), "");
+        assert_eq!(streamed, "Полный текст уже здесь.");
+
+        // A longer closing message is the complete answer even when the deltas
+        // were a slightly different prefix.
+        let mut other = String::from("Начало.");
+        assert_eq!(merge_final_content(&mut other, "Совсем другой, полный ответ."), "");
+        assert_eq!(other, "Совсем другой, полный ответ.");
     }
 }

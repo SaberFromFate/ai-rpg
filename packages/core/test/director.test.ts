@@ -51,11 +51,13 @@ const DEFAULT_CHOICES = calls('choices.offer', {
   options: [{ text: 'Шаг 1' }, { text: 'Шаг 2' }, { text: 'Шаг 3' }],
 })
 
+type ScriptedText = string | Partial<ChatResponse>
+
 interface Script {
   director?: ChatResponse[]
   forced?: ChatResponse[]
-  story?: string[]
-  dialogue?: string[]
+  story?: ScriptedText[]
+  dialogue?: ScriptedText[]
 }
 
 /** Fake model: the same "model" answers every role, routed by the request it gets. */
@@ -78,7 +80,9 @@ function fakeClient(script: Script) {
       }
       if (role === 'story' || role === 'dialogue') {
         const next = queue[role].shift()
-        return { text: next ?? '', toolCalls: [], finishReason: 'stop' }
+        if (next === undefined) return { text: '', toolCalls: [], finishReason: 'stop' }
+        if (typeof next === 'string') return { text: next, toolCalls: [], finishReason: 'stop' }
+        return { text: next.text ?? '', toolCalls: next.toolCalls ?? [], finishReason: next.finishReason ?? 'stop' }
       }
       return { text: '', toolCalls: [], finishReason: 'stop' }
     },
@@ -219,7 +223,7 @@ test('dialogue → prose → choices: the director decides the order and writers
   assert.deepEqual(dialogues[0].request.tools, [])
   assert.equal(dialogues[0].request.stream, true)
   assert.equal(dialogues[0].request.temperature, 1)
-  assert.equal(dialogues[0].request.maxTokens, 600)
+  assert.equal(dialogues[0].request.maxTokens, 2048)
   assert.ok(dialogues[0].request.messages.some((message) => message.content === HISTORY[1].content))
 
   // Story writer: gets the dialogue as the previous piece of the chronicle, never as a question.
@@ -227,7 +231,7 @@ test('dialogue → prose → choices: the director decides the order and writers
   assert.ok(storyTask.includes('— Видела, — Кайра понижает голос.'))
   assert.ok(storyTask.includes('Кайра отводит взгляд и замолкает'))
   assert.deepEqual(stories[0].request.tools, [])
-  assert.equal(stories[0].request.maxTokens, 700)
+  assert.equal(stories[0].request.maxTokens, 2048)
 
   const decisions = steps.filter((step) => step.kind === 'director').map((step) => step.command)
   assert.deepEqual(decisions, ['dialogue.write', 'story.write', 'choices.offer'])
@@ -660,7 +664,7 @@ test('writer output is sanitised: dash dialogue, no tool tags, no choice echoes'
     reconcile: false,
   })
 
-  assert.equal(result.narration, '— Видела, — сказала Кайра. — Утром, у ручья.\n\nТуман стоит стеной.\nТишина.')
+  assert.equal(result.narration, '— Видела, — сказала Кайра. — Утром, у ручья.\n\nТуман стоит стеной.\n\nТишина.')
   assert.ok(!result.narration.includes('<tool_call>'))
   assert.ok(!result.narration.includes('choices.offer'))
 })
@@ -722,4 +726,228 @@ test('a provider that rejects a forced tool_choice is retried on auto', async ()
   assert.equal(recorded[1].request.toolChoice, undefined)
   assert.equal(result.endedBy, 'choices')
   assert.equal(result.choices.length, 3)
+})
+
+test('a piece cut by the token limit is rolled back, retried with a doubled budget and accepted whole', async () => {
+  const resets: Array<string | undefined> = []
+  const { client, recorded } = fakeClient({
+    director: [
+      calls('story.write', { brief: 'пробуждение у столба' }),
+      calls('choices.offer', { options: [{ text: 'А' }, { text: 'Б' }, { text: 'В' }] }),
+    ],
+    story: [
+      { text: 'Сознание возвращается. Затылок гудит тупой боль', finishReason: 'length' },
+      'Сознание возвращается вместе с холодом. Затылок гудит тупой болью, когда ты поднимаешь голову.',
+    ],
+  })
+
+  const result = await runDirectorTurn({
+    client,
+    state: baseState(),
+    history: [],
+    playerAction: 'Осмотреться',
+    onStreamReset: (keep) => resets.push(keep),
+    // The provider budget arrives from the settings: the writer gets it as is.
+    maxTokens: 2048,
+    reconcile: false,
+  })
+
+  const stories = byRole(recorded, 'story')
+  assert.equal(stories.length, 2, 'one retry after a cut answer')
+  assert.equal(stories[0].request.maxTokens, 2048)
+  assert.equal(stories[1].request.maxTokens, 4096, 'the retry gets double the budget')
+  assert.ok(lastUser(stories[1].request).includes('оборвался на середине'))
+  assert.deepEqual(resets, [''], 'the cut draft is removed from the screen before the retry')
+
+  const invocation = result.invocations[0]
+  assert.equal(invocation.ok, true)
+  assert.deepEqual(invocation.result, {
+    accepted: true,
+    words: 13,
+    finishReason: 'stop',
+    attempts: 2,
+  })
+  assert.equal(
+    result.narration,
+    'Сознание возвращается вместе с холодом. Затылок гудит тупой болью, когда ты поднимаешь голову.',
+  )
+})
+
+test('a piece that ends mid-sentence with finishReason stop is treated as cut and retried', async () => {
+  const { client, recorded } = fakeClient({
+    director: [
+      calls('story.write', { brief: 'стена перед героем' }),
+      calls('choices.offer', { options: [{ text: 'А' }, { text: 'Б' }, { text: 'В' }] }),
+    ],
+    story: ['Стена вырастает перед тобой', 'Стена вырастает перед тобой вплотную.'],
+  })
+
+  const result = await runDirectorTurn({
+    client,
+    state: baseState(),
+    history: [],
+    playerAction: 'Иду вперёд',
+    reconcile: false,
+  })
+
+  const stories = byRole(recorded, 'story')
+  assert.equal(stories.length, 2, 'the unfinished ending is not accepted as prose')
+  assert.equal(stories[1].request.maxTokens, 4096)
+  assert.equal(result.narration, 'Стена вырастает перед тобой вплотную.')
+  assert.equal(result.invocations[0].ok, true)
+})
+
+test('a piece cut twice is discarded as a step error; nothing half-written reaches the prose', async () => {
+  const resets: Array<string | undefined> = []
+  const { client, recorded } = fakeClient({
+    director: [
+      calls('story.write', { brief: 'пробуждение у столба' }),
+      calls('choices.offer', { options: [{ text: 'А' }, { text: 'Б' }, { text: 'В' }] }),
+    ],
+    story: [
+      { text: 'Сознание возвращается. Затылок гудит тупой боль', finishReason: 'length' },
+      { text: 'Затылок гудит тупой болью, когда ты', finishReason: 'length' },
+    ],
+  })
+
+  const result = await runDirectorTurn({
+    client,
+    state: baseState(),
+    history: [],
+    playerAction: 'Осмотреться',
+    onStreamReset: (keep) => resets.push(keep),
+    maxTokens: 2048,
+    reconcile: false,
+  })
+
+  const stories = byRole(recorded, 'story')
+  assert.equal(stories.length, 2, 'only one retry, no third writer call')
+  assert.equal(stories[1].request.maxTokens, 4096)
+
+  const invocation = result.invocations[0]
+  assert.equal(invocation.name, 'story.write')
+  assert.equal(invocation.ok, false)
+  assert.match(invocation.error ?? '', /оборвался по лимиту длины/)
+  assert.deepEqual(invocation.result, { finishReason: 'length', attempts: 2, truncated: true })
+  assert.deepEqual(resets, ['', ''], 'both the retry draft and the failed draft are rolled back')
+  assert.equal(result.narration, '')
+
+  // The director sees the failure and the reason in the chronicle.
+  const next = lastUser(byRole(recorded, 'director')[1].request)
+  assert.match(next, /\[ошибка\] story\.write/)
+  assert.ok(next.includes('оборвался по лимиту длины'))
+})
+
+test('a failed retry keeps the pieces already accepted this turn on screen', async () => {
+  const resets: Array<string | undefined> = []
+  const { client } = fakeClient({
+    director: [
+      calls('story.write', { brief: 'первый кусок' }),
+      calls('dialogue.write', { participants: ['Кайра'], purpose: 'ответить' }),
+      calls('choices.offer', { options: [{ text: 'А' }, { text: 'Б' }, { text: 'В' }] }),
+    ],
+    story: ['Первый кусок уже принят.'],
+    dialogue: [
+      { text: '— Слушай, я', finishReason: 'length' },
+      { text: '— Слушай, я хотела сказ', finishReason: 'length' },
+    ],
+  })
+
+  const result = await runDirectorTurn({
+    client,
+    state: baseState(),
+    history: [],
+    playerAction: 'Спрашиваю Кайру',
+    onStreamReset: (keep) => resets.push(keep),
+    reconcile: false,
+  })
+
+  assert.deepEqual(resets, ['Первый кусок уже принят.', 'Первый кусок уже принят.'])
+  assert.deepEqual(
+    result.invocations.map((invocation) => [invocation.name, invocation.ok]),
+    [
+      ['story.write', true],
+      ['dialogue.write', false],
+      ['choices.offer', true],
+    ],
+  )
+  assert.equal(result.narration, 'Первый кусок уже принят.')
+})
+
+test('Latin words in a Russian piece trigger one corrective retry, then the clean piece is accepted', async () => {
+  const { client, recorded } = fakeClient({
+    director: [
+      calls('story.write', { brief: 'осмотр лагеря' }),
+      calls('choices.offer', { options: [{ text: 'А' }, { text: 'Б' }, { text: 'В' }] }),
+    ],
+    story: ['Револьвер лежит поверх кучи, на вид untouched.', 'Револьвер лежит поверх кучи, на вид целый и не тронутый.'],
+  })
+
+  const result = await runDirectorTurn({
+    client,
+    state: baseState(),
+    history: [],
+    playerAction: 'Осмотреться',
+    reconcile: false,
+  })
+
+  const stories = byRole(recorded, 'story')
+  assert.equal(stories.length, 2)
+  const corrective = lastUser(stories[1].request)
+  assert.ok(corrective.includes('untouched'))
+  assert.ok(corrective.includes('только по-русски'))
+  assert.equal(stories[0].request.maxTokens, stories[1].request.maxTokens, 'a language retry adds no budget')
+  assert.equal(result.narration, 'Револьвер лежит поверх кучи, на вид целый и не тронутый.')
+  assert.deepEqual(result.invocations[0].result, {
+    accepted: true,
+    words: 10,
+    finishReason: 'stop',
+    attempts: 2,
+  })
+})
+
+test('a piece that still contains Latin words after the retry is discarded', async () => {
+  const { client } = fakeClient({
+    director: [
+      calls('story.write', { brief: 'осмотр лагеря' }),
+      calls('choices.offer', { options: [{ text: 'А' }, { text: 'Б' }, { text: 'В' }] }),
+    ],
+    story: ['На вид untouched.', 'Всё ещё untouched.'],
+  })
+
+  const result = await runDirectorTurn({
+    client,
+    state: baseState(),
+    history: [],
+    playerAction: 'Осмотреться',
+    reconcile: false,
+  })
+
+  assert.equal(result.narration, '')
+  assert.equal(result.invocations[0].ok, false)
+  assert.match(result.invocations[0].error ?? '', /английские слова \(untouched\)/)
+})
+
+test('Latin names from the state cards are allowed in a Russian piece', async () => {
+  const state = baseState()
+  state.npcs[0].name = 'Kaira'
+  state.character.name = 'Eira'
+  const { client, recorded } = fakeClient({
+    director: [
+      calls('story.write', { brief: 'Кайра смотрит на реку' }),
+      calls('choices.offer', { options: [{ text: 'А' }, { text: 'Б' }, { text: 'В' }] }),
+    ],
+    story: ['Kaira отводит взгляд от реки и молчит.'],
+  })
+
+  const result = await runDirectorTurn({
+    client,
+    state,
+    history: [],
+    playerAction: 'Смотрю на реку',
+    reconcile: false,
+  })
+
+  assert.equal(byRole(recorded, 'story').length, 1, 'no retry for a name from the cards')
+  assert.equal(result.narration, 'Kaira отводит взгляд от реки и молчит.')
 })

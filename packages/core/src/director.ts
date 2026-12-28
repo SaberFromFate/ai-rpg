@@ -18,7 +18,7 @@ import {
 import { awardExperience, autoSpendNpcPoints, XP_AWARD } from './progression'
 import { bioText, stateSummary } from './prompt'
 import { reconcileState } from './reconcile'
-import { sanitizeNarration } from './sanitize'
+import { foreignWords, sanitizeNarration } from './sanitize'
 import { executeTool, selectDirectorTools, toolSpecs } from './tools'
 import { cloneState, DEFAULT_MODULES, sameNpcName, type GameState, type NpcState, type ToolCall } from './types'
 
@@ -45,8 +45,16 @@ const DIALOGUE_TOOL = 'dialogue.write'
 const WRITER_TOOLS = new Set([STORY_TOOL, DIALOGUE_TOOL])
 
 const DIRECTOR_MAX_TOKENS = 900
-const STORY_MAX_TOKENS = 700
-const DIALOGUE_MAX_TOKENS = 600
+/**
+ * Writers get the provider budget instead of a small fixed cap: reasoning
+ * models (GLM, Qwen, DeepSeek) spend part of the answer on hidden thoughts,
+ * and a 600-token cap cuts the prose mid-word. A cut answer is retried once
+ * with double the budget and discarded if it is cut again.
+ */
+const WRITER_MAX_TOKENS = 2048
+const WRITER_MIN_TOKENS = 1024
+const WRITER_MAX_TOKENS_CAP = 8192
+const WRITER_ATTEMPTS = 2
 const FORCED_CHOICES_MAX_TOKENS = 500
 const DIRECTOR_TEMPERATURE_CAP = 0.45
 const DEFAULT_MAX_STEPS = 12
@@ -81,6 +89,8 @@ export interface DirectorOptions {
   maxWrites?: number
   /** Provider creativity, used for story and dialogue writers. */
   temperature?: number
+  /** Provider token limit; writers never get a smaller budget than this. */
+  maxTokens?: number
   rng?: () => number
   /** A tool step finished (dice, state change, writer commission). */
   onTool?: (invocation: ToolInvocation) => void
@@ -88,6 +98,12 @@ export interface DirectorOptions {
   onStep?: (step: DirectorStep) => void
   /** A new writer starts: streamed drafts must continue in a new paragraph. */
   onSegment?: () => void
+  /**
+   * Drops the streamed draft of the current piece. With `keep` the pending
+   * text is set to the already accepted pieces; without it the draft is
+   * cleared completely (used when the turn falls back to plain narration).
+   */
+  onStreamReset?: (keep?: string) => void
   /** Live phase label for the UI. */
   onStatus?: (status: TurnStatus) => void
   /** Send a forced choices.offer when the turn ends without choices (default on). */
@@ -187,6 +203,25 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
   return trimmed ? trimmed : undefined
+}
+
+/** Latin words that belong to the game state (names, places, items) and must not be flagged. */
+function allowedLatinNames(state: GameState): string[] {
+  const words = new Set<string>()
+  const add = (value?: string | null) => {
+    if (!value) return
+    for (const match of value.matchAll(/[A-Za-z][A-Za-z'-]{2,}/g)) words.add(match[0].toLowerCase())
+  }
+  add(state.character.name)
+  add(state.character.profile?.className)
+  for (const npc of state.npcs) {
+    add(npc.name)
+    for (const alias of npc.aliases ?? []) add(alias)
+  }
+  add(state.location)
+  add(state.world?.name)
+  for (const item of state.inventory) add(item.name)
+  return [...words]
 }
 
 function eventText(invocation: ToolInvocation, labels: Labels): string {
@@ -427,20 +462,106 @@ async function askDirector(
   return response
 }
 
-/** Text-only writer call. One retry when the answer comes back empty. */
+interface WriterSettings {
+  temperature: number | undefined
+  /** Token budget of the first attempt. */
+  maxTokens: number
+  language: 'ru' | 'en'
+  kind: 'story' | 'dialogue'
+  /** Latin words from the state that are legitimate in a Russian text. */
+  allowedLatin: string[]
+  /** Remove the streamed draft of the current piece, keeping accepted pieces. */
+  resetDraft: () => void
+  /** Start a new paragraph in the streamed pending text. */
+  beginSegment: () => void
+}
+
+interface WriterOutcome {
+  text: string
+  finishReason: string | null
+  attempts: number
+  truncated: boolean
+  error?: string
+}
+
+/**
+ * Text-only writer call with a quality gate.
+ *
+ * Attempt 1 uses the provider budget. A `length` finish means the model ran
+ * out of tokens (usually inside hidden reasoning) and the piece is cut
+ * mid-word: the streamed draft is rolled back, the budget is doubled and the
+ * same commission is repeated once. An empty answer or Latin words in a
+ * Russian text get one corrective retry. Whatever still fails is discarded and
+ * returned to the director as a step error — nothing half-written is appended.
+ */
 async function askWriter(
   client: ChatClient,
   messages: ChatMessage[],
-  temperature: number | undefined,
-  maxTokens: number,
-): Promise<string> {
-  let text = ''
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const response = await client.chat({ messages, tools: [], temperature, maxTokens, stream: true })
-    text = sanitizeNarration(response.text)
-    if (text) break
+  settings: WriterSettings,
+): Promise<WriterOutcome> {
+  let budget = settings.maxTokens
+  let note: string | undefined
+  let finishReason: string | null = null
+  let truncated = false
+  let foreign: string[] = []
+
+  for (let attempt = 1; attempt <= WRITER_ATTEMPTS; attempt += 1) {
+    if (attempt > 1) {
+      settings.resetDraft()
+      settings.beginSegment()
+    }
+    const request: ChatRequest = {
+      messages: note ? [...messages, { role: 'user', content: note }] : messages,
+      tools: [],
+      temperature: settings.temperature,
+      maxTokens: budget,
+      stream: true,
+    }
+    const response = await client.chat(request)
+    finishReason = response.finishReason
+    const text = sanitizeNarration(response.text ?? '', { dialogueOnly: settings.kind === 'dialogue' })
+    // A cut answer is either flagged by the provider or ends mid-sentence:
+    // book prose always closes with terminal punctuation or a closing quote.
+    const endsWhole = /[.!?…»"')]\s*$/.test(text)
+    truncated = response.finishReason === 'length' || (text.length > 0 && !endsWhole)
+
+    if (truncated) {
+      budget = Math.min(budget * 2, WRITER_MAX_TOKENS_CAP)
+      note =
+        'Предыдущий ответ оборвался на середине (нет законченного конца). Напиши этот же кусок заново — ' +
+        'целиком, законченно и короче, без повтора начала и без черновика.'
+      continue
+    }
+    if (!text) {
+      note = 'Ответ пришёл пустым. Напиши кусок заново по тому же заказу — одним окончательным вариантом.'
+      continue
+    }
+    if (settings.language === 'ru') {
+      const leaked = foreignWords(text, settings.allowedLatin)
+      if (leaked.length > 0) {
+        foreign = leaked
+        note =
+          `В тексте остались английские слова: ${leaked.slice(0, 5).join(', ')}. ` +
+          'Перепиши кусок целиком только по-русски, без английских слов и латиницы, сохранив смысл и структуру.'
+        continue
+      }
+    }
+
+    return { text, finishReason, attempts: attempt, truncated: false }
   }
-  return text
+
+  // Nothing was accepted: remove the last streamed draft from the screen.
+  settings.resetDraft()
+  const missing =
+    settings.kind === 'story'
+      ? 'Прозаик ничего не написал. Попробуй другой шаг или другой brief.'
+      : 'Диалогист ничего не написал. Попробуй другой шаг или другой заказ.'
+  const error = truncated
+    ? `Текст оборвался по лимиту длины даже с увеличенным бюджетом (${budget} токенов). Кусок отброшен — закажи более короткий новый brief с нового места или другой шаг.`
+    : foreign.length > 0
+      ? `В тексте остались английские слова (${foreign.slice(0, 5).join(', ')}). Кусок отброшен — переформулируй заказ по-русски.`
+      : missing
+  return { text: '', finishReason, attempts: WRITER_ATTEMPTS, truncated, error }
 }
 
 /**
@@ -458,6 +579,10 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
   const rng = options.rng ?? (() => Math.random())
   const canon = options.context?.trim()
   const directorTemperature = Math.min(options.temperature ?? DIRECTOR_TEMPERATURE_CAP, DIRECTOR_TEMPERATURE_CAP)
+  const writerBudget = Math.min(
+    WRITER_MAX_TOKENS_CAP,
+    Math.max(WRITER_MIN_TOKENS, Math.round(options.maxTokens ?? WRITER_MAX_TOKENS)),
+  )
 
   const previousState = cloneState(options.state)
   const state = cloneState(options.state)
@@ -494,12 +619,29 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
     options.onStep?.({ kind: 'tool', step, name: invocation.name, ok: invocation.ok })
   }
 
-  const failWriter = (call: ToolCall, step: number, error: string) => {
+  const failWriter = (
+    call: ToolCall,
+    step: number,
+    error: string,
+    details?: { finishReason: string | null; attempts: number; truncated: boolean },
+  ) => {
     remember(
-      { round: step, callId: call.id, name: call.name, arguments: call.arguments, ok: false, error },
+      {
+        round: step,
+        callId: call.id,
+        name: call.name,
+        arguments: call.arguments,
+        ok: false,
+        error,
+        ...(details ? { result: details } : {}),
+      },
       step,
     )
   }
+
+  /** Roll the streamed pending text back to the pieces already accepted this turn. */
+  const resetDraft = () => options.onStreamReset?.(written.join('\n\n'))
+  const beginSegment = () => options.onSegment?.()
 
   const runStory = async (call: ToolCall, args: Record<string, unknown>, step: number) => {
     const brief = nonEmptyString(args.brief)
@@ -523,7 +665,7 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
     }
     options.onSegment?.()
     options.onStatus?.('story')
-    const text = await askWriter(
+    const outcome = await askWriter(
       options.client,
       writerMessages(
         storySystemPrompt(roleOptions),
@@ -531,11 +673,22 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
         options.history,
         storyTask(state, options.playerAction, renderChronicle(chronicle, language), brief),
       ),
-      options.temperature,
-      STORY_MAX_TOKENS,
+      {
+        temperature: options.temperature,
+        maxTokens: writerBudget,
+        language,
+        kind: 'story',
+        allowedLatin: allowedLatinNames(state),
+        resetDraft,
+        beginSegment,
+      },
     )
-    if (!text) {
-      failWriter(call, step, 'Прозаик ничего не написал. Попробуй другой шаг или другой brief.')
+    if (!outcome.text) {
+      failWriter(call, step, outcome.error ?? 'Прозаик ничего не написал. Попробуй другой шаг или другой brief.', {
+        finishReason: outcome.finishReason,
+        attempts: outcome.attempts,
+        truncated: outcome.truncated,
+      })
       return
     }
     stories += 1
@@ -546,13 +699,18 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
       name: STORY_TOOL,
       arguments: call.arguments,
       ok: true,
-      result: { accepted: true, words: countWords(text) },
+      result: {
+        accepted: true,
+        words: countWords(outcome.text),
+        finishReason: outcome.finishReason,
+        attempts: outcome.attempts,
+      },
     }
     invocations.push(invocation)
     options.onTool?.(invocation)
-    chronicle.push({ kind: 'story', text })
-    written.push(text)
-    options.onStep?.({ kind: 'writer', step, tool: STORY_TOOL, brief, text })
+    chronicle.push({ kind: 'story', text: outcome.text })
+    written.push(outcome.text)
+    options.onStep?.({ kind: 'writer', step, tool: STORY_TOOL, brief, text: outcome.text })
   }
 
   const runDialogue = async (call: ToolCall, args: Record<string, unknown>, step: number) => {
@@ -587,7 +745,7 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
     const tone = nonEmptyString(args.tone)
     options.onSegment?.()
     options.onStatus?.('dialogue')
-    const text = await askWriter(
+    const outcome = await askWriter(
       options.client,
       writerMessages(
         dialogueSystemPrompt(roleOptions),
@@ -599,11 +757,22 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
           tone,
         }),
       ),
-      options.temperature,
-      DIALOGUE_MAX_TOKENS,
+      {
+        temperature: options.temperature,
+        maxTokens: writerBudget,
+        language,
+        kind: 'dialogue',
+        allowedLatin: allowedLatinNames(state),
+        resetDraft,
+        beginSegment,
+      },
     )
-    if (!text) {
-      failWriter(call, step, 'Диалогист ничего не написал. Попробуй другой шаг или другой заказ.')
+    if (!outcome.text) {
+      failWriter(call, step, outcome.error ?? 'Диалогист ничего не написал. Попробуй другой шаг или другой заказ.', {
+        finishReason: outcome.finishReason,
+        attempts: outcome.attempts,
+        truncated: outcome.truncated,
+      })
       return
     }
     dialogues += 1
@@ -614,18 +783,23 @@ export async function runDirectorTurn(options: DirectorOptions): Promise<TurnRes
       name: DIALOGUE_TOOL,
       arguments: call.arguments,
       ok: true,
-      result: { accepted: true, words: countWords(text) },
+      result: {
+        accepted: true,
+        words: countWords(outcome.text),
+        finishReason: outcome.finishReason,
+        attempts: outcome.attempts,
+      },
     }
     invocations.push(invocation)
     options.onTool?.(invocation)
-    chronicle.push({ kind: 'dialogue', text })
-    written.push(text)
+    chronicle.push({ kind: 'dialogue', text: outcome.text })
+    written.push(outcome.text)
     options.onStep?.({
       kind: 'writer',
       step,
       tool: DIALOGUE_TOOL,
       brief: `${participants.join(', ')} — ${purpose}${tone ? ` (${tone})` : ''}`,
-      text,
+      text: outcome.text,
     })
   }
 
