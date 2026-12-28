@@ -11,9 +11,12 @@
  *
  * Modes:
  *   - plain chat     — streams a snippet of narration;
- *   - game mode      — when `choices.offer` is among the tools, plays a game
- *                      master: dice.roll first, then narration + inventory.add
- *                      + choices.offer after the tool result comes back;
+ *   - director mode  — when `story.write` is among the tools, plays the game
+ *                      director: picks the next step from the chronicle (roll →
+ *                      story, dialogue → story, …), focused writer calls answer
+ *                      prose/dialogue commissions with plain text;
+ *   - game mode      — legacy: `choices.offer` among tools, dice.roll first,
+ *                      then narration + inventory.add + choices.offer;
  *   - capability probe — answers a `ping` tool call when asked.
  */
 
@@ -80,6 +83,82 @@ function hasTool(body, name) {
   return Array.isArray(body.tools) && body.tools.some((tool) => tool?.function?.name === name)
 }
 
+function toolNames(body) {
+  return Array.isArray(body.tools) ? body.tools.map((tool) => tool?.function?.name ?? '') : []
+}
+
+function systemText(messages = []) {
+  return messages
+    .filter((message) => message?.role === 'system')
+    .map((message) => String(message.content ?? ''))
+    .join('\n')
+}
+
+/** Everything between the chronicle header and the state block of a director prompt. */
+function chronicleSection(messages = []) {
+  const text = lastUserMessage(messages)
+  // Must match the header the engine writes in director.ts.
+  const marker = 'ХРОНИКА ЭТОГО ХОДА (что уже произошло, по порядку):'
+  const start = text.indexOf(marker)
+  if (start < 0) return ''
+  const rest = text.slice(start + marker.length)
+  const end = rest.indexOf('СОСТОЯНИЕ ИГРЫ:')
+  return end >= 0 ? rest.slice(0, end) : rest
+}
+
+function stageDirection(messages = []) {
+  const match = lastUserMessage(messages).match(/ДЕЙСТВИЕ ИГРОКА:\s*«([\s\S]*?)»/)
+  return match ? match[1] : ''
+}
+
+const STORY_PIECE =
+  'Туман над переправой не двигается. Паромщик медленно опускает взгляд, и его пальцы ' +
+  'сжимают край борта. Под лодкой, в чёрной воде, что-то светлеет — моток верёвки, ' +
+  'брошенный кем-то, кто уже не вернулся.'
+
+const DIALOGUE_PIECE =
+  '— Ещё одна, — глухо произносит паромщик, не открывая глаз. — Всем на тот берег. ' +
+  'Только обратно паром не ходит.'
+
+/** Director mode: one decision per call, based only on the chronicle of this turn. */
+function directorAnswer(body) {
+  const messages = body.messages ?? []
+  const action = stageDirection(messages)
+  const chronicle = chronicleSection(messages)
+  const hasRoll = /\[(бросок|roll)\]/.test(chronicle)
+  const hasDialogue = /\[(диалог|dialogue)\]/.test(chronicle)
+  const hasProse = /\[(проза|prose)\]/.test(chronicle)
+
+  const wantsRoll = /брось|бросок|провер|прыг|перепрыг|roll|check|jump/i.test(action)
+  const wantsTalk = /спраш|говор|оклик|скаж|крич|зов|прошу|шепч|отвеч|ask|say|call|shout|tell/i.test(action)
+
+  let call
+  if (wantsRoll && !hasRoll) {
+    call = toolCall('dice.roll', { stat: 'Ловкость', dc: 12, reason: action.slice(0, 80) })
+  } else if (wantsTalk && !hasDialogue) {
+    call = toolCall('dialogue.write', {
+      participants: ['Паромщик'],
+      purpose: 'ответить на вопрос игрока и предупредить о переправе',
+      tone: 'глухо, недоверчиво',
+    })
+  } else if (!hasProse) {
+    call = toolCall('story.write', {
+      brief: 'Паромщик у переправы: туман, лодка, верёвка в воде; без прямой речи',
+    })
+  } else {
+    call = toolCall('choices.offer', GAME_CHOICES)
+  }
+  return { text: '', toolCalls: [call], finish: 'tool_calls' }
+}
+
+/** Focused writer roles: plain text only, no tools. */
+function writerAnswer(body) {
+  const system = systemText(body.messages)
+  if (/мастер диалогов/i.test(system)) return { text: DIALOGUE_PIECE, toolCalls: null, finish: 'stop' }
+  if (/прозаик/i.test(system)) return { text: STORY_PIECE, toolCalls: null, finish: 'stop' }
+  return null
+}
+
 function gameNarration(prompt, toolResult) {
   let roll = ''
   if (toolResult?.content) {
@@ -115,8 +194,26 @@ const GAME_CHOICES = {
 function buildAnswer(body) {
   const prompt = lastUserMessage(body.messages)
   const toolMessage = lastToolMessage(body.messages)
-  const gameMode = hasTool(body, 'choices.offer')
+  const names = toolNames(body)
 
+  // The state audit only looks for missed tool calls; the mock never invents any.
+  if (/аудитор/i.test(systemText(body.messages))) {
+    return { text: '', toolCalls: null, finish: 'stop' }
+  }
+
+  if (names.includes('story.write') || names.includes('dialogue.write')) {
+    return directorAnswer(body)
+  }
+
+  // The forced-choices call carries only choices.offer and ends the turn.
+  if (names.length === 1 && names[0] === 'choices.offer') {
+    return { text: '', toolCalls: [toolCall('choices.offer', GAME_CHOICES)], finish: 'tool_calls' }
+  }
+
+  const editor = writerAnswer(body)
+  if (editor) return editor
+
+  const gameMode = names.includes('choices.offer')
   if (gameMode) {
     if (toolMessage) {
       const calls = []

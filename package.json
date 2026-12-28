@@ -1,6 +1,6 @@
 {
   "name": "ai-rpg",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "private": true,
   "description": "AI RPG — narrative role-playing game driven by a language model",
   "workspaces": [
@@ -13,6 +13,7 @@
     "typecheck": "npm run typecheck --workspace @airpg/desktop",
     "mock:llm": "node tools/mock-provider.mjs",
     "engine:demo": "tsx tools/engine-demo.ts",
+    "test:core": "node --import tsx --test packages/core/test/*.test.ts",
     "clean:cache": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prune-build-cache.ps1",
     "tauri": "npm run tauri --workspace @airpg/desktop"
   },

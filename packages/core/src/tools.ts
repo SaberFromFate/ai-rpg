@@ -11,7 +11,6 @@ import {
   type FlagValue,
   type NpcState,
   type QuestStatus,
-  type ScenePlan,
   type ToolCall,
   type ToolModules,
   type WorldInfo,
@@ -989,58 +988,55 @@ export const advanceTime: ToolDefinition = {
   },
 }
 
-export const scenePlan: ToolDefinition = {
-  name: 'scene.plan',
+/** Director mode: a brief for the prose writer. Does not change the state. */
+export const storyWrite: ToolDefinition = {
+  name: 'story.write',
   description:
-    'Describe what happens in this scene: the outcome, mandatory beats, tone and the player choices. ' +
-    'Calling this ends the turn. Do not write prose.',
+    'Order the next descriptive passage of the scene: surroundings, actions, consequences, a transition. ' +
+    'Prose only — no direct speech, no choices, no tool calls. The brief states WHAT must happen (facts and meaning), not the ready text.',
   parameters: {
     type: 'object',
     properties: {
-      outcome: { type: 'string', description: 'What happened, facts only, 1–3 sentences' },
-      beats: {
-        type: 'array',
-        description: '3–5 mandatory story beats the narrator must cover, in order',
-        items: { type: 'string' },
-      },
-      tone: { type: 'string', description: 'Mood and pacing hint' },
-      forbid: {
-        type: 'array',
-        description: 'What the narrator must not do in this scene',
-        items: { type: 'string' },
-      },
-      choices: {
-        type: 'array',
-        description: '3–4 actions offered to the player',
-        items: {
-          type: 'object',
-          properties: { text: { type: 'string' }, hint: { type: 'string' } },
-          required: ['text'],
-        },
+      brief: {
+        type: 'string',
+        description: 'What this passage must show: 1–3 facts, consequences or a transition',
       },
     },
-    required: ['outcome', 'beats', 'choices'],
+    required: ['brief'],
   },
-  run(args, context) {
-    const outcome = asString(args.outcome, 'outcome')
-    const beats = Array.isArray(args.beats)
-      ? args.beats
-          .filter((beat): beat is string => typeof beat === 'string' && beat.trim().length > 0)
-          .map((beat) => beat.trim())
-      : []
-    if (beats.length === 0) throw new Error('Нужен хотя бы один beat сцены')
+  run(args) {
+    return { accepted: true, brief: asString(args.brief, 'brief') }
+  },
+}
 
-    const choices = parseChoices(args.choices)
-    const plan: ScenePlan = { outcome, beats, choices }
-    if (typeof args.tone === 'string' && args.tone.trim()) plan.tone = args.tone.trim()
-    if (Array.isArray(args.forbid)) {
-      const forbid = args.forbid.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-      if (forbid.length > 0) plan.forbid = forbid
+/** Director mode: a brief for the dialogue writer. Does not change the state. */
+export const dialogueWrite: ToolDefinition = {
+  name: 'dialogue.write',
+  description:
+    'Order spoken lines for the scene: the listed characters say what the purpose asks for. ' +
+    'Call only when someone present is actually speaking. The writer formats the lines as dash dialogue.',
+  parameters: {
+    type: 'object',
+    properties: {
+      participants: {
+        type: 'array',
+        description: 'Names of the characters who speak (the player may be included)',
+        items: { type: 'string' },
+      },
+      purpose: {
+        type: 'string',
+        description: 'What the lines must achieve: what is said, wanted or hidden',
+      },
+      tone: { type: 'string', description: 'Optional mood hint (wary, warm, mocking…)' },
+    },
+    required: ['participants', 'purpose'],
+  },
+  run(args) {
+    const purpose = asString(args.purpose, 'purpose')
+    if (!Array.isArray(args.participants) || args.participants.filter((item) => typeof item === 'string' && item.trim()).length === 0) {
+      throw new Error('Нужен хотя бы один участник диалога')
     }
-
-    context.plan = plan
-    context.choices.splice(0, context.choices.length, ...choices)
-    return { accepted: true, beats: beats.length, choices: choices.length }
+    return { accepted: true, purpose }
   },
 }
 
@@ -1078,11 +1074,12 @@ export function selectTools(modules: ToolModules): ToolDefinition[] {
 }
 
 /**
- * Director mode: the model plans the scene through `scene.plan` instead of
- * writing prose. `choices.offer` is replaced by the choices inside the plan.
+ * Director mode: the model gets the usual state tools plus two writing
+ * commissions (`story.write`, `dialogue.write`) that are carried out by
+ * separate focused calls. `choices.offer` still ends the turn.
  */
 export function selectDirectorTools(modules: ToolModules): ToolDefinition[] {
-  return [...selectTools(modules).filter((tool) => tool.name !== 'choices.offer'), scenePlan]
+  return [...selectTools(modules), storyWrite, dialogueWrite]
 }
 
 /** OpenAI-compatible tool schema array. */

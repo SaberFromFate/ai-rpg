@@ -9,6 +9,10 @@ export interface PromptOptions {
   maxWords?: number
 }
 
+/** Default prose style shared by the classic narrator, director and writers. */
+export const DEFAULT_STYLE =
+  'живое тёмное фэнтези: плотная атмосферная проза с ясной причинно-следственной связью, живые диалоги, конкретные детали, без пафоса и без сухих пересказов'
+
 function clockText(day: number, minute: number): string {
   return `день ${day}, ${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
 }
@@ -175,9 +179,7 @@ export function buildSystemPrompt(
 ): string {
   const language = options.language ?? 'русском'
   const maxWords = options.maxWords ?? 170
-  const style =
-    options.style ??
-    'живое тёмное фэнтези: плотная атмосферная проза с ясной причинно-следственной связью, живые диалоги, конкретные детали, без пафоса и без сухих пересказов'
+  const style = options.style ?? DEFAULT_STYLE
   const names = new Set(tools.map((tool) => tool.name))
   const toolNames = tools.map((tool) => tool.name).join(', ')
 

@@ -95,6 +95,8 @@ export async function chat(
   messages: ChatMessage[],
   tools?: unknown[],
   toolChoice?: ToolChoice,
+  temperature?: number,
+  maxTokens?: number,
 ): Promise<ChatOutcome> {
   const choice = toolChoice
     ? typeof toolChoice === 'string'
@@ -107,6 +109,8 @@ export async function chat(
     messages,
     tools,
     toolChoice: choice,
+    temperature: temperature ?? null,
+    maxTokens: maxTokens ?? null,
   })
 }
 

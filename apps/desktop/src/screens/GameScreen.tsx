@@ -86,6 +86,8 @@ const TOOL_LABELS: Record<string, MessageKey> = {
   'party.set': 'tool.party',
   'quest.log': 'tool.quest',
   'choices.offer': 'tool.choices',
+  'story.write': 'tool.story',
+  'dialogue.write': 'tool.dialogue',
 }
 
 const STATUS_LABELS: Record<TurnStatus, MessageKey> = {
@@ -94,6 +96,9 @@ const STATUS_LABELS: Record<TurnStatus, MessageKey> = {
   tools: 'game.status.tools',
   choices: 'game.status.choices',
   audit: 'game.status.audit',
+  directing: 'game.status.directing',
+  story: 'game.status.story',
+  dialogue: 'game.status.dialogue',
 }
 
 const TEMPERATURE_PRESETS: Array<{ value: number; label: MessageKey }> = [
@@ -170,6 +175,16 @@ function toolDetail(invocation: ToolInvocation, t: Translate): string {
     return t('tool.minutes', { count: Math.round(Number(args.minutes) || 0) })
   }
   if (invocation.name === 'facts.remember' || invocation.name === 'journal.add') return String(args.text ?? '').slice(0, 60)
+  if (invocation.name === 'story.write') {
+    const brief = String(args.brief ?? '')
+    return brief.length > 70 ? `${brief.slice(0, 70)}…` : brief
+  }
+  if (invocation.name === 'dialogue.write') {
+    const participants = Array.isArray(args.participants) ? args.participants.map(String).join(', ') : ''
+    const purpose = String(args.purpose ?? '')
+    const line = participants ? `${participants}: ${purpose}` : purpose
+    return line.length > 70 ? `${line.slice(0, 70)}…` : line
+  }
   return ''
 }
 
@@ -737,13 +752,16 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             modules,
             onDelta: (text) => {
               if (alive()) {
-                setStage('writing')
+                // Writers report their own phase; raw text must not overwrite it.
+                setStage((current) => (current === 'story' || current === 'dialogue' ? current : 'writing'))
                 setPending((current) => (current ? { ...current, text: current.text + text } : current))
               }
             },
             onTool: (invocation) => {
               if (alive()) {
-                setStage('tools')
+                // Writer commissions are shown as chips but are not "tool work":
+                // the next director step changes the phase right away.
+                if (invocation.name !== 'story.write' && invocation.name !== 'dialogue.write') setStage('tools')
                 setPending((current) =>
                   current ? { ...current, tools: [...current.tools, invocation] } : current,
                 )
@@ -752,10 +770,13 @@ export function GameScreen({ t, campaignId, locale, autoHideSidebar, onBack, onN
             onStatus: (status) => {
               if (alive()) setStage(status)
             },
-            onRound: () => {
+            onSegment: () => {
               if (alive()) {
-                setStage('thinking')
-                setPending((current) => (current ? { ...current, text: '' } : current))
+                setPending((current) =>
+                  current && current.text && !/\n\n$/.test(current.text)
+                    ? { ...current, text: `${current.text.replace(/\s+$/, '')}\n\n` }
+                    : current,
+                )
               }
             },
             onStreamReset: () => {

@@ -14,19 +14,26 @@
  *   npm run engine:demo
  *
  * It plays two turns and prints the tool calls, the narration and the state.
+ *
+ * By default the turns run on the director engine (director decides the steps,
+ * focused writer calls answer prose/dialogue commissions). Set
+ * DEMO_ENGINE=classic to run the previous single-prompt engine instead.
  */
 
 import { writeFileSync } from 'node:fs'
 import {
   createInitialState,
+  runDirectorTurn,
   runTurn,
   type ChatClient,
   type ChatMessage,
   type ChatRequest,
   type ChatResponse,
+  type DirectorStep,
   type ToolCall,
 } from '../packages/core/src/index'
 
+const ENGINE = process.env.DEMO_ENGINE === 'classic' ? 'classic' : 'director'
 const BASE = process.env.MOCK_LLM ?? 'http://127.0.0.1:4317/v1'
 const MODEL = process.env.MOCK_MODEL ?? 'mock-storyteller'
 const DISABLE_THINKING = process.env.DISABLE_THINKING === '1'
@@ -166,7 +173,7 @@ async function main() {
   const client = new FetchClient()
   const rng = seededRng(7)
 
-  out(`Провайдер: ${BASE}\nМодель: ${MODEL}\nРазмышления: ${DISABLE_THINKING ? 'выключены' : 'как есть'}\n`)
+  out(`Провайдер: ${BASE}\nМодель: ${MODEL}\nДвижок: ${ENGINE}\nРазмышления: ${DISABLE_THINKING ? 'выключены' : 'как есть'}\n`)
 
   let state = createInitialState({
     location: 'Переправа через Тарн',
@@ -189,13 +196,21 @@ async function main() {
     out(`\n${'='.repeat(74)}\nИГРОК: ${action}\n${'='.repeat(74)}\n`)
 
     const started = Date.now()
-    const result = await runTurn({ client, state, history, playerAction: action, rng })
+    const trace: DirectorStep[] = []
+    const result =
+      ENGINE === 'director'
+        ? await runDirectorTurn({ client, state, history, playerAction: action, rng, onStep: (step) => trace.push(step) })
+        : await runTurn({ client, state, history, playerAction: action, rng })
     const elapsed = ((Date.now() - started) / 1000).toFixed(1)
 
     history = [...history, ...result.messages]
     state = result.state
 
-    out(`\nРаундов: ${result.rounds}, завершение: ${result.endedBy}, время: ${elapsed}s\n\n`)
+    out(`\nРаундов: ${result.rounds}, завершение: ${result.endedBy}, время: ${elapsed}s\n`)
+    if (ENGINE === 'director') {
+      const decisions = trace.filter((step) => step.kind === 'director').map((step) => step.command || '—')
+      out(`  Ход режиссёра: ${decisions.join(' → ')}\n`)
+    }
     for (const invocation of result.invocations) {
       const payload = invocation.ok ? invocation.result : invocation.error
       out(

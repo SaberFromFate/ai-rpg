@@ -584,6 +584,8 @@ pub async fn provider_chat(
     messages: Vec<ChatMessage>,
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
 ) -> Result<ChatOutcome, String> {
     let base = normalize_base(&config.base_url)?;
     let cancel = register_cancel(&state, &request_id);
@@ -632,6 +634,15 @@ pub async fn provider_chat(
 
     if let Some(choice) = tool_choice {
         body["tool_choice"] = normalize_tool_choice(choice);
+    }
+
+    // Per-call overrides: the director decides at a low temperature with a
+    // short answer, focused writer calls use the provider defaults.
+    if let Some(temperature) = temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(max_tokens) = max_tokens {
+        body["max_tokens"] = json!(max_tokens);
     }
 
     if config.disable_thinking {

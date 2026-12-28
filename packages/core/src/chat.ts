@@ -1,4 +1,4 @@
-import type { Choice, GameState, ScenePlan, ToolCall } from './types'
+import type { Choice, GameState, ToolCall } from './types'
 
 /** Minimal transport the engine needs. Implementations live outside core. */
 export interface ChatMessage {
@@ -33,14 +33,12 @@ export interface ChatClient {
 }
 
 /** What the engine is doing right now, for the live status line. */
-export type TurnStatus = 'thinking' | 'writing' | 'tools' | 'choices' | 'audit'
+export type TurnStatus = 'thinking' | 'writing' | 'tools' | 'choices' | 'audit' | 'directing' | 'story' | 'dialogue'
 
 export interface ToolContext {
   state: GameState
   rng: () => number
   choices: Choice[]
-  /** Set by `scene.plan` in director mode. */
-  plan?: ScenePlan
 }
 
 export interface ToolDefinition {

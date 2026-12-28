@@ -2,9 +2,9 @@ import {
   normalizeModules,
   normalizeState,
   reconcileState,
+  runDirectorTurn,
   runNarration,
-  runTurn,
-  selectTools,
+  selectDirectorTools,
   splitNarration,
   type ChatClient,
   type ChatMessage,
@@ -81,6 +81,8 @@ function createClient(
           request.messages as ChatMessage[],
           request.tools as unknown[],
           request.toolChoice,
+          request.temperature,
+          request.maxTokens,
         )
         return {
           text: outcome.text,
@@ -120,8 +122,8 @@ export interface SceneRequest {
   tools?: boolean
   onDelta?: (text: string) => void
   onTool?: (invocation: ToolInvocation) => void
-  /** A new tool round started: the streamed draft is no longer the current scene. */
-  onRound?: (round: number) => void
+  /** A new text piece starts: the streamed draft continues in a new paragraph. */
+  onSegment?: () => void
   /** Live phase of the generation, shown above the streamed prose. */
   onStatus?: (status: TurnStatus) => void
   /** Called when a failed tool attempt has to be retried as plain narration. */
@@ -214,18 +216,19 @@ export async function runScene(request: SceneRequest): Promise<SceneResult> {
 
   if (request.tools !== false) {
     try {
-      const result = await runTurn({
+      // Director engine: the model decides the sequence of steps (rolls, prose,
+      // dialogue, state changes) and focused writer calls carry them out.
+      const result = await runDirectorTurn({
         client,
         state,
         history: turns,
         playerAction: request.action,
         context: request.context,
         language: request.locale,
-        tools: selectTools(normalizeModules(request.modules)),
+        tools: selectDirectorTools(normalizeModules(request.modules)),
         temperature: request.provider.temperature,
-        maxTokens: request.provider.maxTokens,
         onTool: request.onTool,
-        onRound: request.onRound,
+        onSegment: request.onSegment,
         onStatus: request.onStatus,
       })
 
